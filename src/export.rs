@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::recorder::{first_meaningful_line, RecordedClip, VideoEncoder};
@@ -107,13 +107,20 @@ pub fn run_export(
     save_dir: &Path,
     preset: ExportPreset,
     progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<ExportResult, String> {
     let out_path = build_output_path(save_dir, clip, preset);
     let mut budget = 1.0f64;
     let mut last_size = 0u64;
     for _attempt in 0..3 {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&out_path);
+            return Err("Export cancelled.".into());
+        }
         progress.store(0f32.to_bits(), Ordering::Relaxed);
-        let file_size = export_once(ffmpeg, encoder, clip, &out_path, preset, budget, &progress)?;
+        let file_size = export_once(
+            ffmpeg, encoder, clip, &out_path, preset, budget, &progress, &cancel,
+        )?;
         last_size = file_size;
         match preset.hard_limit_bytes() {
             Some(limit) if file_size > limit => {
@@ -137,6 +144,7 @@ pub fn run_export(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_once(
     ffmpeg: &Path,
     encoder: VideoEncoder,
@@ -145,6 +153,7 @@ fn export_once(
     preset: ExportPreset,
     budget: f64,
     progress: &AtomicU32,
+    cancel: &AtomicBool,
 ) -> Result<u64, String> {
     let trim_start = clip.trim_start.max(0.0);
     let trim_dur = clip.trimmed_duration().max(0.2);
@@ -280,11 +289,17 @@ fn export_once(
         })
     });
 
-    // Parse `-progress pipe:1` lines for smooth progress updates
+    // Parse `-progress pipe:1` lines for smooth progress updates, and abort cleanly if cancelled.
+    let mut cancelled = false;
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         let total_us = (trim_dur * 1_000_000.0).max(1.0);
         for line in reader.lines().map_while(Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
             if let Some(val) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = val.trim().parse::<f64>() {
                     let p = (us / total_us).clamp(0.0, 0.99) as f32;
@@ -298,6 +313,11 @@ fn export_once(
         .wait()
         .map_err(|e| format!("FFmpeg export wait failed: {e}"))?;
     let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(out_path);
+        return Err("Export cancelled.".into());
+    }
 
     if !status.success() {
         let _ = std::fs::remove_file(out_path);

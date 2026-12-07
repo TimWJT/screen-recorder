@@ -28,6 +28,17 @@ pub enum VideoEncoder {
 }
 
 impl VideoEncoder {
+    pub fn from_ffmpeg_name(name: &str) -> Option<Self> {
+        match name {
+            "h264_nvenc" => Some(Self::Nvenc),
+            "h264_amf" => Some(Self::Amf),
+            "h264_qsv" => Some(Self::Qsv),
+            "h264_mf" => Some(Self::MediaFoundation),
+            "libx264" => Some(Self::X264),
+            _ => None,
+        }
+    }
+
     pub fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Nvenc => "h264_nvenc",
@@ -181,13 +192,28 @@ impl ActiveRecording {
         let mic_path = dir.join(format!("mic_{stamp}.wav"));
 
         let fps = settings.fps;
+        // Compute target capture dimensions (even-aligned) and use fast multi-threaded swscale
+        // so high-DPI displays (e.g. 3200x2000) lock cleanly at 60 FPS instead of bottlenecking
+        // on single-threaded BGRA->YUV420p CPU conversion.
+        let (cap_w, cap_h, scale_expr) = match settings.resolution.max_height() {
+            Some(max_h) if monitor.height > max_h => {
+                let h = (max_h / 2) * 2;
+                let w = (((monitor.width as f64 * h as f64) / monitor.height as f64).round() as i32 / 2) * 2;
+                (w.max(2), h.max(2), format!("scale={}:{}:flags=fast_bilinear", w.max(2), h.max(2)))
+            }
+            _ => {
+                let w = (monitor.width / 2) * 2;
+                let h = (monitor.height / 2) * 2;
+                (w.max(2), h.max(2), "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear".to_string())
+            }
+        };
         let filter = format!(
-            "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,{scale_expr},format=yuv420p",
             monitor.output_idx, fps
         );
         let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW)
-            .args(["-hide_banner", "-loglevel", "error", "-y"]);
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
         // Screens on a second GPU need ddagrab pointed at that GPU. Only pass it when needed:
         // on adapter 0 (ffmpeg's default anyway) the explicit device made NVENC fail with
         // "no encode device" on this Intel + NVIDIA laptop, because NVENC then tried to use
@@ -303,7 +329,11 @@ impl ActiveRecording {
             mic_audio,
             focus,
             started_at,
-            monitor: monitor.clone(),
+            monitor: MonitorInfo {
+                width: cap_w,
+                height: cap_h,
+                ..monitor.clone()
+            },
             fps,
             auto_cut_enabled: settings.auto_cut_alt_tab,
             wanted_sys_audio: settings.capture_system_audio,

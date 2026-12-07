@@ -27,6 +27,7 @@ use crate::util::{format_bytes, format_time};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionId {
     CycleMonitor,
+    CycleResolution,
     ToggleFps,
     ToggleQuality,
     ToggleSysAudio,
@@ -68,6 +69,7 @@ pub enum AppView<'a> {
         in_target: bool,
         target_title: Option<&'a str>,
     },
+    Stopping,
     Review {
         clip: &'a RecordedClip,
         exporting: Option<(ExportPreset, f32)>,
@@ -335,12 +337,28 @@ impl Renderer {
                         action: ActionId::CycleMonitor,
                     });
 
-                    let half_w = (inner_w - 28.0 - 10.0) / 2.0;
-                    let fps_r = rect(pad + 14.0, y + 78.0, pad + 14.0 + half_w, y + 112.0);
+                    let third_w = (inner_w - 28.0 - 16.0) / 3.0;
+                    let res_r = rect(pad + 14.0, y + 78.0, pad + 14.0 + third_w, y + 112.0);
+                    self.draw_button(
+                        &rt,
+                        res_r,
+                        &format!("Res: {}", snap.settings.resolution.label()),
+                        BTN_BG,
+                        BTN_HOVER,
+                        TEXT,
+                        snap.hover_action == Some(ActionId::CycleResolution),
+                        false,
+                    );
+                    layout.hits.push(HitBox {
+                        rect: res_r,
+                        action: ActionId::CycleResolution,
+                    });
+
+                    let fps_r = rect(res_r.right + 8.0, y + 78.0, res_r.right + 8.0 + third_w, y + 112.0);
                     self.draw_button(
                         &rt,
                         fps_r,
-                        &format!("Frame Rate:  {} FPS", snap.settings.fps),
+                        &format!("{} FPS", snap.settings.fps),
                         BTN_BG,
                         BTN_HOVER,
                         TEXT,
@@ -353,10 +371,10 @@ impl Renderer {
                     });
 
                     let q_label = match snap.settings.quality {
-                        QualityPreset::High => "Quality:  High",
-                        QualityPreset::Balanced => "Quality:  Balanced",
+                        QualityPreset::High => "Quality: High",
+                        QualityPreset::Balanced => "Quality: Bal.",
                     };
-                    let qual_r = rect(fps_r.right + 10.0, y + 78.0, w - pad - 14.0, y + 112.0);
+                    let qual_r = rect(fps_r.right + 8.0, y + 78.0, w - pad - 14.0, y + 112.0);
                     self.draw_button(
                         &rt,
                         qual_r,
@@ -456,7 +474,7 @@ impl Renderer {
                     self.draw_toggle_row(
                         &rt,
                         copy_r,
-                        "Auto-Copy Export for Discord Ctrl+V",
+                        "Auto-Copy Exported File (Ctrl+V)",
                         snap.settings.auto_copy_discord,
                         snap.hover_action == Some(ActionId::ToggleAutoCopy),
                     );
@@ -583,6 +601,27 @@ impl Renderer {
                         rect: stop_r,
                         action: ActionId::StopRecording,
                     });
+                }
+
+                AppView::Stopping => {
+                    let card = rect(pad, y + 8.0, w - pad, y + 150.0);
+                    self.draw_card(&rt, card);
+                    self.draw_text(
+                        &rt,
+                        "Finalizing clip...",
+                        &self.fmt_title,
+                        rect(pad + 16.0, y + 48.0, w - pad - 16.0, y + 82.0),
+                        TEXT,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    self.draw_text(
+                        &rt,
+                        "Flushing video, syncing audio, and computing Auto-Cut trim points",
+                        &self.fmt_small,
+                        rect(pad + 20.0, y + 86.0, w - pad - 20.0, y + 114.0),
+                        MUTED,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
                 }
 
                 AppView::Review {
