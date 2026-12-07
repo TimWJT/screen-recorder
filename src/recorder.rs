@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 use crate::audio::{AudioCapture, AudioSource};
+use crate::capture_target::CaptureSpec;
 use crate::focus::{FocusSummary, FocusTracker};
 use crate::monitors::MonitorInfo;
 use crate::settings::{QualityPreset, Settings};
@@ -179,25 +180,33 @@ pub fn capture_plans(best: VideoEncoder, qsv_ok: bool, monitor: &MonitorInfo) ->
     plans
 }
 
-/// Target capture size (even) and whether it differs from the screen size.
-fn capture_size(monitor: &MonitorInfo, max_height: Option<i32>) -> (i32, i32, bool) {
+/// Target capture size (even) for a `src_w` x `src_h` picture, and whether it's scaled.
+/// Smaller than `max_height` (e.g. a 900x600 region at 1080p) records at its own size.
+fn capture_size(src_w: i32, src_h: i32, max_height: Option<i32>) -> (i32, i32, bool) {
     match max_height {
-        Some(max_h) if monitor.height > max_h => {
+        Some(max_h) if src_h > max_h => {
             let h = (max_h / 2) * 2;
-            let w = (((monitor.width as f64 * h as f64) / monitor.height as f64).round() as i32 / 2) * 2;
+            let w = (((src_w as f64 * h as f64) / src_h as f64).round() as i32 / 2) * 2;
             (w.max(2), h.max(2), true)
         }
         _ => {
-            let w = ((monitor.width / 2) * 2).max(2);
-            let h = ((monitor.height / 2) * 2).max(2);
-            (w, h, w != monitor.width || h != monitor.height)
+            let w = ((src_w / 2) * 2).max(2);
+            let h = ((src_h / 2) * 2).max(2);
+            (w, h, w != src_w || h != src_h)
         }
     }
 }
 
-/// The `-filter_complex` graph for one plan.
-fn capture_filter(plan: CapturePlan, monitor: &MonitorInfo, fps: u32, w: i32, h: i32, scaled: bool) -> String {
-    let grab = format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", monitor.output_idx, fps);
+/// The `-filter_complex` graph for one plan. A crop is done by `ddagrab` itself, on the GPU.
+fn capture_filter(plan: CapturePlan, spec: &CaptureSpec, fps: u32, w: i32, h: i32, scaled: bool) -> String {
+    let crop = match spec.crop {
+        Some(c) => format!(":offset_x={}:offset_y={}:video_size={}x{}", c.x, c.y, c.width, c.height),
+        None => String::new(),
+    };
+    let grab = format!(
+        "ddagrab=output_idx={}{crop}:framerate={}:draw_mouse=1",
+        spec.monitor.output_idx, fps
+    );
     if plan.zero_copy {
         let size = if scaled { format!("w={w}:h={h}:") } else { String::new() };
         format!("{grab},hwmap=derive_device=qsv,format=qsv,vpp_qsv={size}format=nv12")
@@ -256,6 +265,8 @@ pub struct ActiveRecording {
     focus: FocusTracker,
     started_at: Instant,
     monitor: MonitorInfo,
+    /// Window mode: the picked window's title, used instead of the Alt+Tab target's.
+    fixed_title: Option<String>,
     fps: u32,
     auto_cut_enabled: bool,
     wanted_sys_audio: bool,
@@ -272,7 +283,7 @@ impl ActiveRecording {
     pub fn start(
         ffmpeg: &Path,
         plan: CapturePlan,
-        monitor: &MonitorInfo,
+        spec: &CaptureSpec,
         settings: &Settings,
         recorder_hwnd: HWND,
     ) -> Result<Self, String> {
@@ -284,8 +295,10 @@ impl ActiveRecording {
 
         let fps = settings.fps;
         let encoder = plan.encoder;
-        let (cap_w, cap_h, scaled) = capture_size(monitor, settings.resolution.max_height());
-        let filter = capture_filter(plan, monitor, fps, cap_w, cap_h, scaled);
+        let monitor = &spec.monitor;
+        let (src_w, src_h) = spec.size();
+        let (cap_w, cap_h, scaled) = capture_size(src_w, src_h, settings.resolution.max_height());
+        let filter = capture_filter(plan, spec, fps, cap_w, cap_h, scaled);
         let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
@@ -413,6 +426,7 @@ impl ActiveRecording {
                 height: cap_h,
                 ..monitor.clone()
             },
+            fixed_title: spec.target_title.clone(),
             fps,
             auto_cut_enabled: settings.auto_cut_alt_tab,
             wanted_sys_audio: settings.capture_system_audio,
@@ -459,7 +473,10 @@ impl ActiveRecording {
     /// Gracefully stop video + audio + focus tracker and produce a `RecordedClip`.
     pub fn stop(mut self) -> Result<StopOutcome, String> {
         let elapsed = self.started_at.elapsed().as_secs_f64();
-        let focus = self.focus.stop();
+        let mut focus = self.focus.stop();
+        if let Some(t) = self.fixed_title.take() {
+            focus.target_title = Some(t);
+        }
 
         // Send 'q' to FFmpeg stdin for clean Matroska finalization
         if let Some(mut stdin) = self.child.stdin.take() {
@@ -665,14 +682,30 @@ mod tests {
 
     #[test]
     fn capture_size_and_filters() {
-        let m = screen(0x8086, 3200, 2000);
-        assert_eq!(capture_size(&m, Some(1080)), (1728, 1080, true));
-        assert_eq!(capture_size(&m, None), (3200, 2000, false));
+        let m = CaptureSpec::whole(screen(0x8086, 3200, 2000));
+        assert_eq!(capture_size(3200, 2000, Some(1080)), (1728, 1080, true));
+        assert_eq!(capture_size(3200, 2000, None), (3200, 2000, false));
+        // A region smaller than the cap keeps its own size.
+        assert_eq!(capture_size(900, 600, Some(1080)), (900, 600, false));
         let zc = CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true };
         assert!(capture_filter(zc, &m, 60, 1728, 1080, true).ends_with("vpp_qsv=w=1728:h=1080:format=nv12"));
         assert!(capture_filter(zc, &m, 60, 3200, 2000, false).ends_with("vpp_qsv=format=nv12"));
         let cpu = CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false };
         assert!(capture_filter(cpu, &m, 60, 3200, 2000, false).contains("hwdownload"));
+        assert!(!capture_filter(cpu, &m, 60, 3200, 2000, false).contains("offset_x"));
+    }
+
+    #[test]
+    fn crop_goes_into_ddagrab() {
+        let spec = CaptureSpec {
+            crop: Some(crate::capture_target::CropRect { x: 101, y: 57, width: 900, height: 600 }),
+            ..CaptureSpec::whole(screen(0x8086, 3200, 2000))
+        };
+        let zc = CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true };
+        let f = capture_filter(zc, &spec, 60, 900, 600, false);
+        assert!(f.starts_with("ddagrab=output_idx=0:offset_x=101:offset_y=57:video_size=900x600:framerate=60"), "{f}");
+        // Zero-copy stays available: the crop is even.
+        assert!(capture_plans(VideoEncoder::Nvenc, true, &spec.plan_monitor())[0].zero_copy);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::export::{ExportPreset, ExportResult};
 use crate::monitors::MonitorInfo;
 use crate::recorder::RecordedClip;
+use crate::capture_target::CaptureMode;
 use crate::settings::{QualityPreset, Settings};
 use crate::util::{format_bytes, format_time};
 
@@ -54,6 +55,11 @@ pub enum ActionId {
     PickMicDevice,
     ToggleCloseToTray,
     ToggleStartHidden,
+    SetModeMonitor,
+    SetModeWindow,
+    SetModeRegion,
+    PickWindow,
+    PickRegion,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +110,8 @@ pub struct ExportView {
 pub struct UiSnapshot<'a> {
     pub settings: &'a Settings,
     pub monitors: &'a [MonitorInfo],
+    /// Title of the window picked for Window mode (runtime only).
+    pub window_target: Option<&'a str>,
     /// Header badge for how recording will encode (`None` while still probing).
     pub encoder_badge: Option<&'static str>,
     pub ffmpeg_found: bool,
@@ -360,7 +368,7 @@ impl Renderer {
             match &snap.view {
                 AppView::Ready => {
                     // --- Capture Card ---
-                    let card1 = rect(pad, y, w - pad, y + 124.0);
+                    let card1 = rect(pad, y, w - pad, y + 162.0);
                     self.draw_card(&rt, card1);
                     self.draw_text(
                         &rt,
@@ -371,30 +379,86 @@ impl Renderer {
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
 
-                    let mon_label = snap
-                        .monitors
-                        .get(snap.settings.monitor_index)
-                        .or_else(|| snap.monitors.first())
-                        .map(|m| m.label())
-                        .unwrap_or_else(|| "Display 1".into());
-                    let mon_r = rect(pad + 14.0, y + 34.0, w - pad - 14.0, y + 70.0);
+                    // Mode: whole screen | window | region
+                    let mode = snap.settings.capture_mode;
+                    let seg_w = (inner_w - 28.0 - 8.0) / 3.0;
+                    for (i, (label, m, action)) in [
+                        ("Whole screen", CaptureMode::Monitor, ActionId::SetModeMonitor),
+                        ("Window", CaptureMode::Window, ActionId::SetModeWindow),
+                        ("Region", CaptureMode::Region, ActionId::SetModeRegion),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let left = pad + 14.0 + i as f32 * (seg_w + 4.0);
+                        let seg_r = rect(left, y + 34.0, left + seg_w, y + 64.0);
+                        let on = mode == m;
+                        self.draw_button(
+                            &rt,
+                            seg_r,
+                            label,
+                            if on { DISCORD } else { BTN_BG },
+                            if on { DISCORD_HOVER } else { BTN_HOVER },
+                            TEXT,
+                            snap.hover_action == Some(action),
+                            on,
+                        );
+                        layout.hits.push(HitBox { rect: seg_r, action });
+                    }
+
+                    // What will be recorded in that mode (click to change it).
+                    let (target_label, target_action) = match mode {
+                        CaptureMode::Monitor => {
+                            let mon_label = snap
+                                .monitors
+                                .get(snap.settings.monitor_index)
+                                .or_else(|| snap.monitors.first())
+                                .map(|m| m.label())
+                                .unwrap_or_else(|| "Display 1".into());
+                            (format!("Monitor:  {mon_label}"), ActionId::CycleMonitor)
+                        }
+                        CaptureMode::Window => (
+                            match snap.window_target {
+                                Some(t) => {
+                                    let t: String = t.chars().take(34).collect();
+                                    format!("Window area:  {t}  \u{25BE}")
+                                }
+                                None => "Pick a window...".to_string(),
+                            },
+                            ActionId::PickWindow,
+                        ),
+                        CaptureMode::Region => (
+                            match snap.settings.last_region {
+                                Some(r) if snap.monitors.len() > 1 => format!(
+                                    "Region:  {} \u{00D7} {} on Display {}  \u{25BE}",
+                                    r.width,
+                                    r.height,
+                                    r.monitor_index + 1
+                                ),
+                                Some(r) => format!("Region:  {} \u{00D7} {}  \u{25BE}", r.width, r.height),
+                                None => "Select an area...".to_string(),
+                            },
+                            ActionId::PickRegion,
+                        ),
+                    };
+                    let mon_r = rect(pad + 14.0, y + 72.0, w - pad - 14.0, y + 108.0);
                     self.draw_button(
                         &rt,
                         mon_r,
-                        &format!("Monitor:  {mon_label}"),
+                        &target_label,
                         BTN_BG,
                         BTN_HOVER,
                         TEXT,
-                        snap.hover_action == Some(ActionId::CycleMonitor),
+                        snap.hover_action == Some(target_action),
                         false,
                     );
                     layout.hits.push(HitBox {
                         rect: mon_r,
-                        action: ActionId::CycleMonitor,
+                        action: target_action,
                     });
 
                     let third_w = (inner_w - 28.0 - 16.0) / 3.0;
-                    let res_r = rect(pad + 14.0, y + 78.0, pad + 14.0 + third_w, y + 112.0);
+                    let res_r = rect(pad + 14.0, y + 116.0, pad + 14.0 + third_w, y + 150.0);
                     self.draw_button(
                         &rt,
                         res_r,
@@ -410,7 +474,7 @@ impl Renderer {
                         action: ActionId::CycleResolution,
                     });
 
-                    let fps_r = rect(res_r.right + 8.0, y + 78.0, res_r.right + 8.0 + third_w, y + 112.0);
+                    let fps_r = rect(res_r.right + 8.0, y + 116.0, res_r.right + 8.0 + third_w, y + 150.0);
                     self.draw_button(
                         &rt,
                         fps_r,
@@ -430,7 +494,7 @@ impl Renderer {
                         QualityPreset::High => "Quality: High",
                         QualityPreset::Balanced => "Quality: Bal.",
                     };
-                    let qual_r = rect(fps_r.right + 8.0, y + 78.0, w - pad - 14.0, y + 112.0);
+                    let qual_r = rect(fps_r.right + 8.0, y + 116.0, w - pad - 14.0, y + 150.0);
                     self.draw_button(
                         &rt,
                         qual_r,
@@ -446,7 +510,7 @@ impl Renderer {
                         action: ActionId::ToggleQuality,
                     });
 
-                    y += 136.0;
+                    y += 174.0;
 
                     // --- Audio Card ---
                     let card2 = rect(pad, y, w - pad, y + 96.0);

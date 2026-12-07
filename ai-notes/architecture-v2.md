@@ -2,7 +2,7 @@
 
 > **Audience:** Implementation blueprint for Claude (or any engineer) to review and implement in 5 independent phases.
 > **Baseline:** `master` @ `1f34e88` (plus QSV Direct zero-copy in `recorder.rs`).
-> **Status (2026-12-08):** Phases 1 and 2 built (see §2.4, §3.4). Phases 3–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
+> **Status (2026-12-08):** Phases 1, 2 and 3 built (see §2.4, §3.4, §4.5). Phases 4–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
 > **Next:** build Phase 1 → 4 in order. Run the §6.7 clap test (check 3) as soon as the Phase 5 `AudioRing` exists, before building the rest of Replay.
 >
 > **Constraints:** Pure native Rust + Win32 + Direct2D + DirectWrite (`windows = "0.62"`), **no new external crates** (offline-cached `windows 0.62`, `serde`, `serde_json`, `chrono` only), release binary kept tiny (< ~700 KB), 0 clippy warnings (`cargo clippy --release -- -D warnings`).
@@ -279,6 +279,13 @@ A dedicated, self-contained Win32 layered overlay window (does not pollute `main
 - **Region:** Drag a region on a 200% DPI 3200×2000 monitor; verify recorded clip has exact physical pixel dimensions and crisp pixels, and QSV Direct stays active.
 - **Window:** Pick a Chrome or VS Code window; verify no invisible border padding, filename uses the window's app slug, and minimizing the window before Start shows a clear banner instead of crashing.
 - **Multi-monitor:** Drag region on Display 2 (if present), verify `output_idx` and monitor-relative `offset_x/y` are correct.
+
+### 4.5 As built (2026-12-08)
+- Files: `src/capture_target.rs` (model, `fit_to_monitor`, `resolve_window`, `resolve_region`, tests), `src/overlay.rs` (picker), `recorder.rs` takes a `CaptureSpec`, Capture card in `ui.rs`, wiring in `main.rs`. `LOGICAL_H` 600 → 640.
+- Capture card: segmented `Whole screen | Window | Region` + target button (`Monitor: ...` cycles screens, `Window area: <title> ▾`, `Region: W × H ▾`). Switching to Window/Region with nothing picked opens the picker straight away. Start with nothing picked, a minimized or closed window, or a region whose screen is gone shows a banner (tray notification if hidden).
+- Overlay: no `WDA_EXCLUDEFROMCAPTURE` (nothing records while it's up, and it hid the picker from screenshots). Redraws only the changed area via `UpdateLayeredWindowIndirect` + `prcDirty`. Pills are GDI text on an opaque background (alpha fixed up after drawing). Cancels on Esc, right-click, or losing focus. Window list also skips `WS_EX_TRANSPARENT` windows (GPU overlays) and desktop/taskbar classes. Hotkey is ignored while the picker is open.
+- Window mode while recording: checked once a second; moved/minimized/closed shows "Window moved or closed. Still recording the original area." once.
+- Verified on the 3200×2000 laptop (one screen): ddagrab crop with odd offsets works with QSV Direct at 60 fps; region 902×602 recorded at exactly 902×602, QSV Direct; window pick highlighted exactly the DWM bounds (1774×1188), recorded 1612×1080 (1080p cap), move warning appeared; minimized window → banner; Esc closes the picker and brings the window back. Not tested: second monitor, real mouse drags by a person, DPI mix across screens.
 
 ---
 

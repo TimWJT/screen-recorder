@@ -9,11 +9,13 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod capture_target;
 mod clipboard;
 mod export;
 mod focus;
 mod hotkeys;
 mod monitors;
+mod overlay;
 mod recorder;
 mod settings;
 mod tray;
@@ -59,7 +61,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::{enumerate_audio_devices, AudioDeviceInfo, AudioSource};
+use crate::capture_target::{resolve_region, resolve_window, window_bounds, CaptureMode, CaptureSpec, WindowTarget};
 use crate::clipboard::copy_file_to_clipboard;
+use crate::overlay::{PickKind, PickResult};
 use crate::hotkeys::HK_TOGGLE_RECORD;
 use crate::export::{run_export, ExportPreset, ExportResult, ExportSignals};
 use crate::monitors::{enumerate_monitors, MonitorInfo};
@@ -99,7 +103,7 @@ const NIN_BALLOONUSERCLICK: u32 = 0x405;
 const LOGICAL_W: i32 = 470;
 // 600 (was 570): the Review screen with a status banner + "Saved" card overlapped the
 // New Recording button by a few pixels at 570.
-const LOGICAL_H: i32 = 600;
+const LOGICAL_H: i32 = 640;
 const WINDOW_STYLE_MAIN: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
@@ -142,6 +146,14 @@ enum AppMode {
     },
 }
 
+/// Checks once a second whether the recorded window moved or closed.
+struct WindowWatch {
+    hwnd_raw: isize,
+    rect: RECT,
+    last_check: std::time::Instant,
+    warned: bool,
+}
+
 struct AppState {
     hwnd: HWND,
     renderer: Renderer,
@@ -172,6 +184,14 @@ struct AppState {
     /// Device lists for the Settings screen, read when it opens and after each pick.
     sys_devices: Vec<AudioDeviceInfo>,
     mic_devices: Vec<AudioDeviceInfo>,
+    /// Window mode's picked window (not saved: window handles don't survive a restart).
+    window_target: Option<WindowTarget>,
+    /// The Window/Region picker is open (hotkeys and tray actions wait).
+    picking: bool,
+    /// What the current recording captures; fallback plans reuse it.
+    record_spec: Option<CaptureSpec>,
+    /// Window mode while recording: the window and where it was at Start.
+    window_watch: Option<WindowWatch>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -390,6 +410,10 @@ fn main() {
                 rebinding: false,
                 sys_devices: Vec::new(),
                 mic_devices: Vec::new(),
+                window_target: None,
+                picking: false,
+                record_spec: None,
+                window_watch: None,
                 rx,
                 tx,
             });
@@ -635,6 +659,68 @@ fn selected_monitor(app: &AppState) -> MonitorInfo {
         .unwrap_or_else(MonitorInfo::fallback)
 }
 
+/// The screen the Ready screen's GPU badge describes: the saved region's screen in Region
+/// mode, otherwise the selected one (a picked window's screen is only known at Start).
+fn badge_monitor(app: &AppState) -> MonitorInfo {
+    match (app.settings.capture_mode, app.settings.last_region) {
+        (CaptureMode::Region, Some(r)) => match resolve_region(&app.monitors, r) {
+            Ok(spec) => spec.plan_monitor(),
+            Err(_) => selected_monitor(app),
+        },
+        _ => selected_monitor(app),
+    }
+}
+
+/// What Start would record right now, or why it can't.
+fn resolve_spec(app: &AppState) -> Result<CaptureSpec, String> {
+    match app.settings.capture_mode {
+        CaptureMode::Monitor => Ok(CaptureSpec::whole(selected_monitor(app))),
+        CaptureMode::Window => match &app.window_target {
+            Some(t) => resolve_window(&app.monitors, t),
+            None => Err("Pick a window first (Capture card, \"Pick a window...\").".into()),
+        },
+        CaptureMode::Region => match app.settings.last_region {
+            Some(r) => resolve_region(&app.monitors, r),
+            None => Err("Select an area first (Capture card, \"Select an area...\").".into()),
+        },
+    }
+}
+
+/// Open the full-screen Window/Region picker. Runs its own message loop, so call it with the
+/// app state released. The main window hides while it's up.
+fn run_area_picker(hwnd: HWND, kind: PickKind) {
+    let Some(monitors) = with_app(|app| {
+        if app.picking || !matches!(app.mode, AppMode::Ready) {
+            return None;
+        }
+        app.picking = true;
+        app.status_banner = None;
+        app.monitors = enumerate_monitors();
+        Some(app.monitors.clone())
+    })
+    .flatten() else {
+        return;
+    };
+    let result = overlay::pick(kind, &monitors, hwnd);
+    with_app(|app| {
+        app.picking = false;
+        app.hover_action = None;
+        match result {
+            PickResult::Window(t) => {
+                app.window_target = Some(t);
+                app.settings.capture_mode = CaptureMode::Window;
+            }
+            PickResult::Region(r) => {
+                app.settings.last_region = Some(r);
+                app.settings.capture_mode = CaptureMode::Region;
+            }
+            PickResult::Cancelled => {}
+        }
+        app.settings.save();
+    });
+    show_and_focus(hwnd);
+}
+
 /// Handle finished background work and live recording checks. Called on every timer tick
 /// and whenever a worker wakes the UI. Returns whether to repaint.
 fn pump(app: &mut AppState) -> bool {
@@ -794,6 +880,12 @@ fn pump(app: &mut AppState) -> bool {
         }
     }
 
+    if matches!(app.mode, AppMode::Recording(_)) {
+        check_window_watch(app);
+    } else {
+        app.window_watch = None;
+    }
+
     match &app.mode {
         AppMode::Recording(_) => need_repaint = true,
         AppMode::Review { exporting: Some(_), .. } => need_repaint = true,
@@ -801,6 +893,24 @@ fn pump(app: &mut AppState) -> bool {
     }
     sync_timer(app);
     need_repaint
+}
+
+/// Window mode records a fixed area: say so (once) if the window moves or closes.
+fn check_window_watch(app: &mut AppState) {
+    let Some(w) = app.window_watch.as_mut() else {
+        return;
+    };
+    if w.warned || w.last_check.elapsed() < std::time::Duration::from_secs(1) {
+        return;
+    }
+    w.last_check = std::time::Instant::now();
+    let hwnd = HWND(w.hwnd_raw as *mut _);
+    let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() && !IsIconic(hwnd).as_bool() };
+    let moved = !alive || window_bounds(hwnd).is_none_or(|r| r != w.rect);
+    if moved {
+        w.warned = true;
+        app.status_banner = Some(("Window moved or closed. Still recording the original area.".into(), true));
+    }
 }
 
 fn to_dip(hwnd: HWND, px: i32) -> f32 {
@@ -903,7 +1013,7 @@ unsafe extern "system" fn wnd_proc(
 
         WM_HOTKEY if wparam.0 as i32 == HK_TOGGLE_RECORD => {
             with_app(|app| {
-                {
+                if !app.picking {
                     toggle_recording(app);
                     sync_timer(app);
                 }
@@ -979,6 +1089,7 @@ unsafe extern "system" fn wnd_proc(
             let mut repaint = false;
             let mut pending_confirm: Option<&'static str> = None;
             let mut pending_pick: Option<(AudioSource, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F)> = None;
+            let mut pending_area: Option<PickKind> = None;
             with_app(|app| {
                 {
                     // Check trim handles first
@@ -1005,6 +1116,19 @@ unsafe extern "system" fn wnd_proc(
                             ActionId::PickMicDevice => Some(AudioSource::Microphone),
                             _ => None,
                         };
+                        let pick = match action {
+                            ActionId::PickWindow => Some(PickKind::Window),
+                            ActionId::PickRegion => Some(PickKind::Region),
+                            // Switching to a mode with nothing picked yet opens the picker.
+                            ActionId::SetModeWindow if app.window_target.is_none() => Some(PickKind::Window),
+                            ActionId::SetModeRegion if app.settings.last_region.is_none() => Some(PickKind::Region),
+                            _ => None,
+                        };
+                        if let Some(kind) = pick {
+                            handle_action(app, action);
+                            pending_area = Some(kind);
+                            return;
+                        }
                         if let Some(src) = source {
                             // The menu pumps messages: show it after releasing the state borrow.
                             if app.rebinding {
@@ -1028,6 +1152,10 @@ unsafe extern "system" fn wnd_proc(
             });
             if let Some((src, anchor)) = pending_pick {
                 run_device_menu(hwnd, src, anchor);
+                repaint = true;
+            }
+            if let Some(kind) = pending_area {
+                run_area_picker(hwnd, kind);
                 repaint = true;
             }
             if let Some(q) = pending_confirm {
@@ -1110,11 +1238,12 @@ unsafe extern "system" fn wnd_proc(
                     let encoder_badge = match &app.mode {
                         AppMode::Recording(rec) => Some(rec.plan().describe()),
                         _ if app.encoder.is_none() => None,
-                        _ => plans_for(app, &selected_monitor(app)).first().map(|p| p.describe()),
+                        _ => plans_for(app, &badge_monitor(app)).first().map(|p| p.describe()),
                     };
                     let snap = UiSnapshot {
                         settings: &app.settings,
                         monitors: &app.monitors,
+                        window_target: app.window_target.as_ref().map(|t| t.title.as_str()),
                         encoder_badge,
                         ffmpeg_found: app.ffmpeg.is_some(),
                         view,
@@ -1325,7 +1454,15 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             app.status_banner = None;
         }
         // Handled in WM_LBUTTONDOWN (the menu must run outside the state borrow).
-        ActionId::PickSysDevice | ActionId::PickMicDevice => {}
+        ActionId::PickSysDevice | ActionId::PickMicDevice | ActionId::PickWindow | ActionId::PickRegion => {}
+        ActionId::SetModeMonitor | ActionId::SetModeWindow | ActionId::SetModeRegion => {
+            app.settings.capture_mode = match action {
+                ActionId::SetModeWindow => CaptureMode::Window,
+                ActionId::SetModeRegion => CaptureMode::Region,
+                _ => CaptureMode::Monitor,
+            };
+            app.settings.save();
+        }
         ActionId::ToggleCloseToTray => {
             app.settings.minimize_to_tray = !app.settings.minimize_to_tray;
             app.settings.save();
@@ -1636,7 +1773,27 @@ fn start_recording(app: &mut AppState) {
     if app.settings.monitor_index >= app.monitors.len() {
         app.settings.monitor_index = 0;
     }
-    let mut plans = plans_for(app, &selected_monitor(app));
+    let spec = match resolve_spec(app) {
+        Ok(spec) => spec,
+        Err(e) => {
+            if window_hidden(app.hwnd) {
+                app.tray.notify("Can't start recording", &e);
+            }
+            app.status_banner = Some((e, true));
+            return;
+        }
+    };
+    app.window_watch = match (&app.window_target, app.settings.capture_mode) {
+        (Some(t), CaptureMode::Window) => window_bounds(t.hwnd()).map(|rect| WindowWatch {
+            hwnd_raw: t.hwnd_raw,
+            rect,
+            last_check: std::time::Instant::now(),
+            warned: false,
+        }),
+        _ => None,
+    };
+    let mut plans = plans_for(app, &spec.plan_monitor());
+    app.record_spec = Some(spec);
     let first = plans.remove(0);
     start_recording_with(app, first, plans);
 }
@@ -1646,10 +1803,12 @@ fn start_recording_with(app: &mut AppState, plan: CapturePlan, mut fallbacks: Ve
     let Some(ffmpeg) = app.ffmpeg.clone() else {
         return;
     };
-    let monitor = selected_monitor(app);
+    let Some(spec) = app.record_spec.clone() else {
+        return;
+    };
     let mut plan = plan;
     loop {
-        match ActiveRecording::start(&ffmpeg, plan, &monitor, &app.settings, app.hwnd) {
+        match ActiveRecording::start(&ffmpeg, plan, &spec, &app.settings, app.hwnd) {
             Ok(rec) => {
                 app.status_banner = None;
                 app.hover_action = None;

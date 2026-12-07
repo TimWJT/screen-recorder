@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capture_target::{CaptureMode, RegionRect};
 use crate::util::default_videos_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,12 @@ pub struct Settings {
     pub sys_audio_device_id: Option<String>,
     #[serde(default)]
     pub mic_device_id: Option<String>,
+    /// Whole monitor, one window's area, or a dragged region.
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
+    /// The last dragged region, so re-recording the same area is one click.
+    #[serde(default)]
+    pub last_region: Option<RegionRect>,
 }
 
 impl Default for Settings {
@@ -126,6 +133,8 @@ impl Default for Settings {
             record_hotkey: Hotkey::F9,
             sys_audio_device_id: None,
             mic_device_id: None,
+            capture_mode: CaptureMode::Monitor,
+            last_region: None,
         }
     }
 }
@@ -220,6 +229,18 @@ mod tests {
         let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
         assert_eq!(s.record_hotkey, Hotkey::F9);
         assert!(s.sys_audio_device_id.is_none() && s.mic_device_id.is_none());
+    }
+
+    #[test]
+    fn capture_mode_and_region_round_trip() {
+        let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
+        assert_eq!(s.capture_mode, CaptureMode::Monitor);
+        assert!(s.last_region.is_none());
+        let s = Settings::from_json_lenient(
+            r#"{"capture_mode": "Region", "last_region": {"monitor_index": 0, "x": 10, "y": 20, "width": 640, "height": 360}}"#,
+        );
+        assert_eq!(s.capture_mode, CaptureMode::Region);
+        assert_eq!(s.last_region.map(|r| r.width), Some(640));
     }
 
     #[test]
