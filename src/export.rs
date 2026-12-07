@@ -1,0 +1,387 @@
+//! One-click exporter: Full Quality MP4, Discord Free (<= 10 MB), and Discord Nitro (<= 50 MB).
+//!
+//! Computes optimal bitrate + resolution/FPS scaling automatically so clips always fit under
+//! Discord's upload cap while staying as crisp as possible, and streams real-time progress.
+
+use std::io::{BufRead, BufReader, Read};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use crate::recorder::{first_meaningful_line, RecordedClip, VideoEncoder};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPreset {
+    DiscordFree,  // <= 9.5 MB (safe under 10 MB Discord Free limit)
+    DiscordNitro, // <= 48 MB (safe under 50 MB Nitro Basic limit)
+    FullQuality,  // Crisp full-res MP4
+}
+
+impl ExportPreset {
+    /// Discord's hard upload limit in bytes (decimal MB, the stricter reading), if any.
+    fn hard_limit_bytes(self) -> Option<u64> {
+        match self {
+            Self::DiscordFree => Some(10_000_000),
+            Self::DiscordNitro => Some(50_000_000),
+            Self::FullQuality => None,
+        }
+    }
+
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::DiscordFree => "discord",
+            Self::DiscordNitro => "nitro",
+            Self::FullQuality => "full",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DiscordFree => "Discord (10 MB)",
+            Self::DiscordNitro => "Nitro (50 MB)",
+            Self::FullQuality => "Full Quality",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportResult {
+    pub output_path: PathBuf,
+    pub file_size: u64,
+    pub preset: ExportPreset,
+}
+
+/// Build a clean filename like `2026-12-07_13-40-12_Valorant_discord.mp4`.
+pub fn build_output_path(save_dir: &Path, clip: &RecordedClip, preset: ExportPreset) -> PathBuf {
+    let _ = std::fs::create_dir_all(save_dir);
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let app_slug = clip
+        .focus
+        .target_title
+        .as_deref()
+        .map(sanitize_slug)
+        .filter(|s| !s.is_empty());
+
+    let name = match app_slug {
+        Some(slug) => format!("{stamp}_{slug}_{}.mp4", preset.suffix()),
+        None => format!("{stamp}_{}.mp4", preset.suffix()),
+    };
+    save_dir.join(name)
+}
+
+fn sanitize_slug(title: &str) -> String {
+    // Take the LAST " - " / " — " segment (usually the app name, e.g. "Google Chrome") so page or
+    // document titles don't end up in a filename that gets shared. Then keep ASCII alphanumerics.
+    let short = title
+        .split(" - ")
+        .last()
+        .unwrap_or(title)
+        .split(" — ")
+        .last()
+        .unwrap_or(title);
+    let cleaned: String = short
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let collapsed: String = cleaned
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    collapsed.chars().take(24).collect()
+}
+
+/// Run the FFmpeg trim + audio mix + encode synchronously (call from a worker thread).
+/// Updates `progress` (f32 bits in `0.0..=1.0`) as FFmpeg encodes.
+///
+/// Discord presets are checked against the real upload limit afterwards: one-pass bitrate
+/// targeting can overshoot, so if the file is too big it is re-encoded at a lower bitrate.
+pub fn run_export(
+    ffmpeg: &Path,
+    encoder: VideoEncoder,
+    clip: &RecordedClip,
+    save_dir: &Path,
+    preset: ExportPreset,
+    progress: Arc<AtomicU32>,
+) -> Result<ExportResult, String> {
+    let out_path = build_output_path(save_dir, clip, preset);
+    let mut budget = 1.0f64;
+    let mut last_size = 0u64;
+    for _attempt in 0..3 {
+        progress.store(0f32.to_bits(), Ordering::Relaxed);
+        let file_size = export_once(ffmpeg, encoder, clip, &out_path, preset, budget, &progress)?;
+        last_size = file_size;
+        match preset.hard_limit_bytes() {
+            Some(limit) if file_size > limit => {
+                // Shrink the target by how much we overshot, plus a safety margin.
+                budget *= (limit as f64 / file_size as f64) * 0.92;
+            }
+            _ => {
+                progress.store(1.0f32.to_bits(), Ordering::Relaxed);
+                return Ok(ExportResult {
+                    output_path: out_path,
+                    file_size,
+                    preset,
+                });
+            }
+        }
+    }
+    Err(format!(
+        "Couldn't fit the clip under the limit ({:.1} MB). Trim it shorter and try again. File kept: {}",
+        last_size as f64 / 1_000_000.0,
+        out_path.file_name().and_then(|n| n.to_str()).unwrap_or("export")
+    ))
+}
+
+fn export_once(
+    ffmpeg: &Path,
+    encoder: VideoEncoder,
+    clip: &RecordedClip,
+    out_path: &Path,
+    preset: ExportPreset,
+    budget: f64,
+    progress: &AtomicU32,
+) -> Result<u64, String> {
+    let trim_start = clip.trim_start.max(0.0);
+    let trim_dur = clip.trimmed_duration().max(0.2);
+
+    let has_sys = clip.sys_audio_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let has_mic = clip.mic_audio_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let has_audio = has_sys || has_mic;
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+    ];
+
+    // Input 0: video (accurate seek)
+    args.extend([
+        "-ss".into(),
+        format!("{trim_start:.3}"),
+        "-t".into(),
+        format!("{trim_dur:.3}"),
+        "-i".into(),
+        clip.video_path.to_string_lossy().into_owned(),
+    ]);
+
+    // Optional Input 1 / 2: WASAPI system audio and/or mic, shifted onto the video timeline.
+    // (If an offset is negative the first few ms are lost instead of delayed; in practice audio
+    // always starts before FFmpeg's first frame so offsets are positive.)
+    if has_sys {
+        if let Some(p) = &clip.sys_audio_path {
+            let ss = (trim_start + clip.sys_audio_offset).max(0.0);
+            args.extend([
+                "-ss".into(),
+                format!("{ss:.3}"),
+                "-t".into(),
+                format!("{trim_dur:.3}"),
+                "-i".into(),
+                p.to_string_lossy().into_owned(),
+            ]);
+        }
+    }
+    if has_mic {
+        if let Some(p) = &clip.mic_audio_path {
+            let ss = (trim_start + clip.mic_audio_offset).max(0.0);
+            args.extend([
+                "-ss".into(),
+                format!("{ss:.3}"),
+                "-t".into(),
+                format!("{trim_dur:.3}"),
+                "-i".into(),
+                p.to_string_lossy().into_owned(),
+            ]);
+        }
+    }
+
+    // Build filter_complex if mixing 2 audio tracks, plus optional video scaling for Discord
+    let (v_filter, v_codec_args, audio_kbps) = match preset {
+        ExportPreset::FullQuality => {
+            let mut vc = vec!["-c:v".to_string(), encoder.ffmpeg_name().to_string()];
+            for a in encoder.quality_args(crate::settings::QualityPreset::High) {
+                vc.push(a.to_string());
+            }
+            (None, vc, 192u32)
+        }
+        ExportPreset::DiscordFree => compute_size_limited_params(9.2 * budget, trim_dur, clip.height, clip.fps, has_audio),
+        ExportPreset::DiscordNitro => compute_size_limited_params(47.0 * budget, trim_dur, clip.height, clip.fps, has_audio),
+    };
+
+    if has_sys && has_mic {
+        let mut fc = String::new();
+        if let Some(vf) = &v_filter {
+            fc.push_str(&format!("[0:v]{vf}[vout];"));
+        }
+        fc.push_str("[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.97:level=0[aout]");
+        args.extend(["-filter_complex".into(), fc]);
+        if v_filter.is_some() {
+            args.extend(["-map".into(), "[vout]".into()]);
+        } else {
+            args.extend(["-map".into(), "0:v:0".into()]);
+        }
+        args.extend(["-map".into(), "[aout]".into()]);
+    } else {
+        if let Some(vf) = &v_filter {
+            args.extend(["-vf".into(), vf.clone()]);
+        }
+        args.extend(["-map".into(), "0:v:0".into()]);
+        if has_audio {
+            args.extend(["-map".into(), "1:a:0".into()]);
+        }
+    }
+
+    args.extend(v_codec_args);
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+
+    if has_audio {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{audio_kbps}k"),
+            "-ac".into(),
+            "2".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        out_path.to_string_lossy().into_owned(),
+    ]);
+
+    // normalize=0 keeps game audio at full volume when the mic is mixed in (the default halves
+    // both); alimiter stops the sum from clipping.
+    let mut child = Command::new(ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run FFmpeg export: {e}"))?;
+
+    // Drain stderr on its own thread so a chatty FFmpeg can't block while we read stdout.
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        })
+    });
+
+    // Parse `-progress pipe:1` lines for smooth progress updates
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        let total_us = (trim_dur * 1_000_000.0).max(1.0);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<f64>() {
+                    let p = (us / total_us).clamp(0.0, 0.99) as f32;
+                    progress.store(p.to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("FFmpeg export wait failed: {e}"))?;
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    if !status.success() {
+        let _ = std::fs::remove_file(out_path);
+        let reason = first_meaningful_line(&stderr).unwrap_or_else(|| "unknown FFmpeg error".into());
+        return Err(format!("Export failed: {reason}"));
+    }
+
+    Ok(std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
+}
+
+/// Compute libx264 ABR/VBV + adaptive resolution/FPS parameters aiming under `target_mb` (MiB).
+/// `run_export` verifies the real size afterwards. Uses `libx264 -preset veryfast` for Discord exports because software x264 has far superior
+/// bits-per-pixel quality and exact size predictability at low bitrates than hardware encoders.
+fn compute_size_limited_params(
+    target_mb: f64,
+    duration_secs: f64,
+    src_height: i32,
+    src_fps: u32,
+    has_audio: bool,
+) -> (Option<String>, Vec<String>, u32) {
+    let total_kbits = target_mb * 1024.0 * 1024.0 * 8.0 / 1000.0;
+    let total_kbps = total_kbits / duration_secs.max(0.5);
+
+    let audio_kbps = if !has_audio {
+        0
+    } else if total_kbps < 250.0 {
+        48
+    } else if total_kbps < 450.0 {
+        64
+    } else if total_kbps < 1200.0 {
+        96
+    } else {
+        128
+    };
+
+    // Reserve ~4% for MP4 container overhead
+    // Low floor so long clips can still squeeze under the cap (at 360p) instead of overshooting.
+    let video_kbps = ((total_kbps * 0.96) - audio_kbps as f64).clamp(60.0, 12000.0) as u32;
+
+    // Smart adaptive downscale so long clips stay clean instead of blocky
+    let target_h = if video_kbps < 300 {
+        360
+    } else if video_kbps < 500 {
+        480
+    } else if video_kbps < 2800 {
+        720
+    } else {
+        1080
+    };
+
+    let target_fps = if video_kbps < 1400 && src_fps > 30 {
+        Some(30u32)
+    } else {
+        None
+    };
+
+    let mut filters: Vec<String> = Vec::new();
+    if src_height > target_h {
+        filters.push(format!("scale=-2:{target_h}:flags=lanczos"));
+    }
+    if let Some(fps) = target_fps {
+        filters.push(format!("fps={fps}"));
+    }
+    let vf = if filters.is_empty() {
+        None
+    } else {
+        Some(filters.join(","))
+    };
+
+    let maxrate = ((video_kbps as f64) * 1.15) as u32;
+    let bufsize = video_kbps * 2;
+
+    let codec_args = vec![
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "veryfast".into(),
+        "-b:v".into(),
+        format!("{video_kbps}k"),
+        "-maxrate".into(),
+        format!("{maxrate}k"),
+        "-bufsize".into(),
+        format!("{bufsize}k"),
+    ];
+
+    (vf, codec_args, audio_kbps)
+}

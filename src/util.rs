@@ -1,0 +1,149 @@
+//! Small Windows & formatting helpers.
+
+use std::path::{Path, PathBuf};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn hinstance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).unwrap_or_default().into() }
+}
+
+/// Returns the user's Videos folder (falling back to `%USERPROFILE%\Videos` or current dir).
+pub fn default_videos_dir() -> PathBuf {
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
+            let s = pwstr.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
+            if !s.is_empty() {
+                let p = PathBuf::from(s).join("Screen Recorder");
+                let _ = std::fs::create_dir_all(&p);
+                return p;
+            }
+        }
+    }
+    let fallback = std::env::var("USERPROFILE")
+        .map(|u| PathBuf::from(u).join("Videos").join("Screen Recorder"))
+        .unwrap_or_else(|_| PathBuf::from("Recordings"));
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Temporary staging folder for raw recordings before trim/export.
+pub fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("screen-recorder-clips");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Format seconds as `MM:SS.d` (e.g. `01:23.4`).
+pub fn format_time(secs: f64) -> String {
+    let s = secs.max(0.0);
+    let mins = (s / 60.0).floor() as u64;
+    let rem = s - (mins as f64) * 60.0;
+    format!("{:02}:{:04.1}", mins, rem)
+}
+
+/// Format bytes as a compact human-readable string (e.g. `8.4 MB`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Open a file or folder in Windows Explorer / default player.
+pub fn open_in_shell(path: &Path) {
+    let verb = wide("open");
+    let target = wide(&path.to_string_lossy());
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Reveal a file selected inside Windows Explorer.
+pub fn reveal_in_explorer(path: &Path) {
+    let verb = wide("open");
+    let explorer = wide("explorer.exe");
+    let args = wide(&format!("/select,\"{}\"", path.to_string_lossy()));
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(explorer.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Locate `ffmpeg.exe` either next to the executable or on `PATH`.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join("ffmpeg.exe");
+            if local.is_file() {
+                return Some(local);
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("ffmpeg.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    // Check common WinGet install path
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let winget = PathBuf::from(local_app).join("Microsoft\\WinGet\\Packages");
+        if let Ok(entries) = std::fs::read_dir(winget) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.contains("ffmpeg") {
+                    if let Some(found) = find_file_recursive(&entry.path(), "ffmpeg.exe", 3) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_file_recursive(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.file_name().and_then(|n| n.to_str()).map(|n| n.eq_ignore_ascii_case(filename)).unwrap_or(false) {
+            return Some(p);
+        } else if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, filename, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
