@@ -2,7 +2,7 @@
 
 > **Audience:** Implementation blueprint for Claude (or any engineer) to review and implement in 5 independent phases.
 > **Baseline:** `master` @ `1f34e88` (plus QSV Direct zero-copy in `recorder.rs`).
-> **Status (2026-12-08):** Plan only, no v2 code yet. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
+> **Status (2026-12-08):** Phase 1 built (icon + tray, see §2.4). Phases 2–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
 > **Next:** build Phase 1 → 4 in order. Run the §6.7 clap test (check 3) as soon as the Phase 5 `AudioRing` exists, before building the rest of Replay.
 >
 > **Constraints:** Pure native Rust + Win32 + Direct2D + DirectWrite (`windows = "0.62"`), **no new external crates** (offline-cached `windows 0.62`, `serde`, `serde_json`, `chrono` only), release binary kept tiny (< ~700 KB), 0 clippy warnings (`cargo clippy --release -- -D warnings`).
@@ -84,6 +84,15 @@ The current window is `470 × 600` logical DIPs. Fitting all 5 upgrades onto a s
 - Taskbar, titlebar, Alt+Tab switcher, and tray all show the custom icon.
 - Icon switches to red while recording; right-click tray menu starts/stops recording and quits cleanly.
 - Launching a second `.exe` while hidden in tray brings the existing window back to foreground.
+
+### 2.4 As built (2026-12-08)
+- Icons are drawn in `src/tray.rs` (4x supersampled) at the exact size Windows asks for, so they stay sharp at 200%. Idle = dark lens, white ring, red dot; Recording = solid red disc with white centre. `ReplayArmed` is left for Phase 5.
+- `assets/app.res` + `assets/icon.ico` are written by the ignored test `cargo test --release -- --ignored write_icon_assets`; `build.rs` links the `.res` (exe is ~605 KB).
+- Tray menu: Show / Start-Stop recording (F9) / Open recordings folder / Hide to tray when closing (checkbox) / Start hidden in tray (checkbox) / Quit. The two checkboxes stand in for the Phase 2 Settings screen; move them there then.
+- Deviation: with "Hide to tray when closing" on, X hides the window **in every mode, including while recording** (nothing is lost, F9 still stops). Quit from the tray runs the usual discard prompt.
+- When the window is hidden, a notification says "Clip ready" after a stop, or why a recording failed; clicking it opens the window.
+- Also fixed: `settings.json` saved with a UTF-8 BOM (Notepad, PowerShell 5) was silently ignored.
+- Checked live: window/exe icons, X hides to tray, second launch unhides, F9 records while hidden and swaps the icon. Not checked by hand: real mouse clicks on the tray icon, the right-click menu, and the notification popping up (Windows 11 puts new tray icons in the ^ overflow).
 
 ---
 

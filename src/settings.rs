@@ -64,6 +64,15 @@ pub struct Settings {
     /// Whether Intel Quick Sync worked in the last encoder probe (enables 60 fps GPU capture).
     #[serde(default)]
     pub cached_qsv: Option<bool>,
+    /// The close button hides the window to the tray instead of quitting.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Launch with only the tray icon showing.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// The one-time "still running in the tray" notification was shown.
+    #[serde(default)]
+    pub tray_hint_shown: bool,
 }
 
 impl Default for Settings {
@@ -81,6 +90,9 @@ impl Default for Settings {
             save_dir: default_videos_dir(),
             cached_encoder: None,
             cached_qsv: None,
+            minimize_to_tray: false,
+            start_minimized: false,
+            tray_hint_shown: false,
         }
     }
 }
@@ -112,6 +124,8 @@ impl Settings {
     /// Parse settings, keeping every field that's valid: a bad or missing field falls back to
     /// its default instead of resetting everything.
     pub fn from_json_lenient(data: &str) -> Self {
+        // Notepad and PowerShell 5 save UTF-8 with a BOM, which serde_json rejects.
+        let data = data.strip_prefix('\u{feff}').unwrap_or(data);
         if let Ok(s) = serde_json::from_str::<Settings>(data) {
             return s;
         }
@@ -160,6 +174,18 @@ mod tests {
         assert_eq!(s.fps, 30);
         assert!(s.capture_mic);
         assert_eq!(s.quality, QualityPreset::High);
+    }
+
+    #[test]
+    fn old_settings_file_gets_tray_defaults() {
+        let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
+        assert!(!s.minimize_to_tray && !s.start_minimized && !s.tray_hint_shown);
+    }
+
+    #[test]
+    fn bom_is_ignored() {
+        let s = Settings::from_json_lenient("\u{feff}{\"fps\": 30}");
+        assert_eq!(s.fps, 30);
     }
 
     #[test]

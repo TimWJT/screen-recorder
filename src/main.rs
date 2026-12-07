@@ -15,6 +15,7 @@ mod focus;
 mod monitors;
 mod recorder;
 mod settings;
+mod tray;
 mod ui;
 mod util;
 
@@ -42,6 +43,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F9,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, IsWindowVisible,
+    SetMenuDefaultItem, TrackPopupMenu, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_CONTEXTMENU,
+    WM_NULL,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     IsIconic, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_KEYDOWN, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
@@ -60,6 +65,7 @@ use crate::recorder::{
     StopOutcome, VideoEncoder,
 };
 use crate::settings::{QualityPreset, Settings};
+use crate::tray::{IconKind, Tray, WM_APP_TRAY};
 use crate::ui::{
     point_in_rect, ActionId, AppView, DragHandle, ExportView, LayoutResult, Point2F, Renderer,
     UiSnapshot,
@@ -77,6 +83,17 @@ const WM_APP_WAKE: u32 = WM_APP + 1;
 /// A recording that fails this soon after starting is retried with the next capture plan.
 const EARLY_FAILURE_SECS: f64 = 6.0;
 const HK_TOGGLE_RECORD: i32 = 1;
+// Tray menu commands.
+const IDM_OPEN: u32 = 1;
+const IDM_TOGGLE_REC: u32 = 2;
+const IDM_OPEN_FOLDER: u32 = 3;
+const IDM_CLOSE_TO_TRAY: u32 = 4;
+const IDM_START_HIDDEN: u32 = 5;
+const IDM_QUIT: u32 = 6;
+// Tray events (NOTIFYICON_VERSION_4, in LOWORD(lParam)).
+const NIN_SELECT: u32 = 0x400;
+const NIN_KEYSELECT: u32 = 0x401;
+const NIN_BALLOONUSERCLICK: u32 = 0x405;
 const LOGICAL_W: i32 = 470;
 // 600 (was 570): the Review screen with a status banner + "Saved" card overlapped the
 // New Recording button by a few pixels at 570.
@@ -143,6 +160,10 @@ struct AppState {
     hover_action: Option<ActionId>,
     dragging: DragHandle,
     status_banner: Option<(String, bool)>,
+    tray: Tray,
+    /// When the window last lost focus. Clicking the tray icon takes focus from the window
+    /// before the click arrives, so this tells "was in front" apart from "was behind".
+    deactivated_at: Option<std::time::Instant>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -219,10 +240,8 @@ fn main() {
             Ok(h) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     if let Ok(existing) = FindWindowW(WND_CLASS, PCWSTR::null()) {
-                        if IsIconic(existing).as_bool() {
-                            let _ = ShowWindow(existing, SW_RESTORE);
-                        }
-                        let _ = SetForegroundWindow(existing);
+                        // SW_SHOW too: SW_RESTORE alone doesn't unhide a window hidden in the tray.
+                        show_and_focus(existing);
                     }
                     let _ = CloseHandle(h);
                     return;
@@ -309,6 +328,11 @@ fn main() {
             std::mem::size_of::<i32>() as u32,
         );
 
+        crate::tray::register_taskbar_created();
+        let tray = Tray::new(hwnd);
+        // Without a tray icon (Explorer not running) a hidden window couldn't be brought back.
+        let start_hidden = settings.start_minimized && tray.is_added();
+
         // Apply hide-from-capture affinity
         apply_capture_affinity(hwnd, settings.hide_from_capture);
 
@@ -350,6 +374,8 @@ fn main() {
                 hover_action: None,
                 dragging: DragHandle::None,
                 status_banner: init_banner,
+                tray,
+                deactivated_at: None,
                 rx,
                 tx,
             });
@@ -361,7 +387,9 @@ fn main() {
             }
         });
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        if !start_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         let _ = InvalidateRect(Some(hwnd), None, false);
 
         let mut msg = MSG::default();
@@ -402,6 +430,116 @@ fn apply_capture_affinity(hwnd: HWND, hide: bool) {
     unsafe {
         let affinity = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
         let _ = SetWindowDisplayAffinity(hwnd, affinity);
+    }
+}
+
+/// Unhide (from the tray), restore (if minimised) and bring the window to the front.
+fn show_and_focus(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn window_hidden(hwnd: HWND) -> bool {
+    unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+}
+
+/// Hide to the tray; the first time, say where the app went.
+fn hide_to_tray(app: &mut AppState) {
+    unsafe {
+        let _ = ShowWindow(app.hwnd, SW_HIDE);
+    }
+    if !app.settings.tray_hint_shown {
+        app.settings.tray_hint_shown = true;
+        app.settings.save();
+        app.tray.notify(
+            "Still running in the tray",
+            "F9 still starts and stops recording. Right-click the tray icon to quit.",
+        );
+    }
+}
+
+/// Left-click on the tray icon: show the window, or hide it if it was already in front.
+fn toggle_from_tray(app: &mut AppState) {
+    let hwnd = app.hwnd;
+    let just_in_front = app
+        .deactivated_at
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400));
+    let in_front = unsafe { GetForegroundWindow() } == hwnd || just_in_front;
+    if !window_hidden(hwnd) && in_front {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    } else {
+        show_and_focus(hwnd);
+    }
+}
+
+/// Build and show the tray right-click menu; returns the chosen command (0 = none).
+/// Must be called while the app state is NOT borrowed (the menu pumps messages).
+fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
+    let Some((rec_label, rec_enabled, close_to_tray, start_hidden)) = with_app(|app| {
+        let (label, enabled) = match app.mode {
+            AppMode::Ready => ("Start recording (F9)", app.ffmpeg.is_some()),
+            AppMode::Recording(_) => ("Stop recording (F9)", true),
+            AppMode::Stopping => ("Finishing clip...", false),
+            AppMode::Review { .. } => ("Start recording (F9)", false),
+        };
+        (label, enabled, app.settings.minimize_to_tray, app.settings.start_minimized)
+    }) else {
+        return 0;
+    };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
+        let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let rec = crate::util::wide(rec_label);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN as usize, w!("Show Screen Recorder"));
+        let _ = AppendMenuW(
+            menu,
+            if rec_enabled { MF_STRING } else { MF_STRING | MF_GRAYED },
+            IDM_TOGGLE_REC as usize,
+            PCWSTR(rec.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_FOLDER as usize, w!("Open recordings folder"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, checked(close_to_tray), IDM_CLOSE_TO_TRAY as usize, w!("Hide to tray when closing"));
+        let _ = AppendMenuW(menu, checked(start_hidden), IDM_START_HIDDEN as usize, w!("Start hidden in tray"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT as usize, w!("Quit"));
+        let _ = SetMenuDefaultItem(menu, IDM_OPEN, 0);
+        // Without SetForegroundWindow the menu doesn't close when clicking elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            x,
+            y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as u32
+    }
+}
+
+/// Ask before throwing work away, then quit. Must be called while the app state is NOT borrowed.
+fn quit(hwnd: HWND) {
+    let warning = with_app(|app| discard_warning(app, true)).flatten();
+    if warning.is_none_or(|q| {
+        show_and_focus(hwnd);
+        confirm(hwnd, q)
+    }) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -452,6 +590,12 @@ fn sync_timer(app: &mut AppState) {
         }
         app.timer_on = want;
     }
+    let kind = if matches!(app.mode, AppMode::Recording(_)) {
+        IconKind::Recording
+    } else {
+        IconKind::Idle
+    };
+    app.tray.set_kind(kind);
 }
 
 /// The capture plans for the selected monitor with what's known about the encoders.
@@ -503,8 +647,14 @@ fn pump(app: &mut AppState) -> bool {
                                 exporting: None,
                                 last_export: None,
                             };
+                            if window_hidden(app.hwnd) {
+                                app.tray.notify("Clip ready", "Click here to trim and save it.");
+                            }
                         }
                         Err(e) => {
+                            if window_hidden(app.hwnd) {
+                                app.tray.notify("Recording failed", &e);
+                            }
                             app.status_banner = Some((e, true));
                             app.mode = AppMode::Ready;
                         }
@@ -585,6 +735,9 @@ fn pump(app: &mut AppState) -> bool {
                 // Capture broke partway (UAC prompt, lock screen, driver reset): keep what was
                 // recorded instead of throwing it away.
                 app.status_banner = Some((format!("{err} What was recorded before that is kept."), true));
+                if window_hidden(app.hwnd) {
+                    app.tray.notify("Recording stopped", "Capture broke partway. Click here to keep what was recorded.");
+                }
                 app.mode = AppMode::Review {
                     clip: out.clip,
                     exporting: None,
@@ -606,6 +759,9 @@ fn pump(app: &mut AppState) -> bool {
                 ));
             }
         } else {
+            if window_hidden(app.hwnd) {
+                app.tray.notify("Recording failed", &err);
+            }
             app.status_banner = Some((err, true));
             // The cached encoder may be stale (driver update, GPU switched off): probe again.
             if early {
@@ -912,11 +1068,73 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_CLOSE => {
-            // Closing used to silently throw away a recording in progress or an unsaved clip.
-            let warning = with_app(|app| discard_warning(app, true)).flatten();
-            if warning.is_none_or(|q| confirm(hwnd, q)) {
-                let _ = DestroyWindow(hwnd);
+            // "Hide to tray when closing": nothing is lost, the recording/clip stays.
+            let hidden = with_app(|app| {
+                if app.settings.minimize_to_tray && app.tray.is_added() {
+                    hide_to_tray(app);
+                    true
+                } else {
+                    false
+                }
+            });
+            if hidden != Some(true) {
+                // Closing used to silently throw away a recording in progress or an unsaved clip.
+                quit(hwnd);
             }
+            LRESULT(0)
+        }
+
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                with_app(|app| app.deactivated_at = Some(std::time::Instant::now()));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_APP_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                NIN_SELECT | NIN_KEYSELECT => {
+                    with_app(toggle_from_tray);
+                }
+                NIN_BALLOONUSERCLICK => show_and_focus(hwnd),
+                WM_CONTEXTMENU => {
+                    let x = (wparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    match run_tray_menu(hwnd, x, y) {
+                        IDM_OPEN => show_and_focus(hwnd),
+                        IDM_TOGGLE_REC => {
+                            with_app(|app| {
+                                match &app.mode {
+                                    AppMode::Ready => start_recording(app),
+                                    AppMode::Recording(_) => stop_recording(app),
+                                    _ => {}
+                                }
+                                sync_timer(app);
+                            });
+                        }
+                        IDM_OPEN_FOLDER => {
+                            with_app(|app| handle_action(app, ActionId::OpenFolder));
+                        }
+                        IDM_CLOSE_TO_TRAY => {
+                            with_app(|app| {
+                                app.settings.minimize_to_tray = !app.settings.minimize_to_tray;
+                                app.settings.save();
+                            });
+                        }
+                        IDM_START_HIDDEN => {
+                            with_app(|app| {
+                                app.settings.start_minimized = !app.settings.start_minimized;
+                                app.settings.save();
+                            });
+                        }
+                        IDM_QUIT => quit(hwnd),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
 
@@ -924,7 +1142,10 @@ unsafe extern "system" fn wnd_proc(
             // Moved to a monitor with different scaling: use Windows' suggested size and DPI.
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let r = &*(lparam.0 as *const RECT);
-            with_app(|app| app.renderer.set_dpi(dpi));
+            with_app(|app| {
+                app.renderer.set_dpi(dpi);
+                app.tray.refresh_dpi();
+            });
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -964,6 +1185,14 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+
+        _ if crate::tray::is_taskbar_created(msg) => {
+            // Explorer restarted (or the DPI changed): the tray icon has to be added again.
+            with_app(|app| {
+                app.tray.add();
+            });
             LRESULT(0)
         }
 
