@@ -16,6 +16,7 @@ mod focus;
 mod hotkeys;
 mod monitors;
 mod overlay;
+mod preview;
 mod recorder;
 mod settings;
 mod tray;
@@ -64,6 +65,7 @@ use crate::audio::{enumerate_audio_devices, AudioDeviceInfo, AudioSource};
 use crate::capture_target::{resolve_region, resolve_window, window_bounds, CaptureMode, CaptureSpec, WindowTarget};
 use crate::clipboard::copy_file_to_clipboard;
 use crate::overlay::{PickKind, PickResult};
+use crate::preview::{fit_size, PreviewEngine, PreviewFrame, PreviewKind, PreviewRequest};
 use crate::hotkeys::HK_TOGGLE_RECORD;
 use crate::export::{run_export, ExportPreset, ExportResult, ExportSignals};
 use crate::monitors::{enumerate_monitors, MonitorInfo};
@@ -110,6 +112,7 @@ const WINDOW_STYLE_MAIN: WINDOW_STYLE =
 enum WorkerMsg {
     EncoderDetected(EncoderProbe),
     RecordingStopped(Result<StopOutcome, String>),
+    PreviewReady(PreviewFrame),
     ExportFinished {
         id: u64,
         result: Result<ExportResult, String>,
@@ -192,6 +195,10 @@ struct AppState {
     record_spec: Option<CaptureSpec>,
     /// Window mode while recording: the window and where it was at Start.
     window_watch: Option<WindowWatch>,
+    /// Pulls trim-handle preview frames (None without FFmpeg).
+    preview: Option<PreviewEngine>,
+    /// Trim handle under the mouse on the Review screen (shows its frame).
+    handle_hover: DragHandle,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -380,6 +387,15 @@ fn main() {
             None
         };
 
+        let preview_engine = ffmpeg.clone().map(|f| {
+            let ptx = tx.clone();
+            let hwnd_raw = hwnd.0 as isize;
+            PreviewEngine::start(f, move |frame| {
+                let _ = ptx.send(WorkerMsg::PreviewReady(frame));
+                wake_ui(hwnd_raw);
+            })
+        });
+
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 hwnd,
@@ -414,6 +430,8 @@ fn main() {
                 picking: false,
                 record_spec: None,
                 window_watch: None,
+                preview: preview_engine,
+                handle_hover: DragHandle::None,
                 rx,
                 tx,
             });
@@ -774,6 +792,13 @@ fn pump(app: &mut AppState) -> bool {
                     out.clip.cleanup_temp_files();
                 }
             }
+            WorkerMsg::PreviewReady(frame) => {
+                if let AppMode::Review { clip, .. } = &app.mode {
+                    if frame.video_path == clip.video_path {
+                        app.renderer.set_preview_frame(frame);
+                    }
+                }
+            }
             WorkerMsg::ExportFinished { id, result } => {
                 if let AppMode::Review {
                     exporting,
@@ -1004,6 +1029,10 @@ unsafe extern "system" fn wnd_proc(
                 if app.hover_action.take().is_some() {
                     repaint = true;
                 }
+                if app.dragging == DragHandle::None && app.handle_hover != DragHandle::None {
+                    app.handle_hover = DragHandle::None;
+                    repaint = true;
+                }
             });
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1038,8 +1067,15 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if app.dragging != DragHandle::None {
                         update_trim_drag(app, pt.x);
+                        request_preview(app, PreviewKind::Drag);
                         repaint = true;
                     } else {
+                        let hover = handle_at(app, pt);
+                        if hover != app.handle_hover {
+                            app.handle_hover = hover;
+                            request_preview(app, PreviewKind::Exact);
+                            repaint = true;
+                        }
                         let new_hover = app
                             .layout
                             .hits
@@ -1064,7 +1100,7 @@ unsafe extern "system" fn wnd_proc(
             let mut handled = false;
             with_app(|app| {
                 {
-                    if app.dragging != DragHandle::None {
+                    if app.dragging != DragHandle::None || app.handle_hover != DragHandle::None {
                         let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
                             LoadCursorW(None, IDC_SIZEWE).ok(),
                         );
@@ -1096,6 +1132,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(lh) = app.layout.trim_left_handle {
                         if point_in_rect(pt, expand_rect(lh, 6.0)) {
                             app.dragging = DragHandle::TrimStart;
+                            request_preview(app, PreviewKind::Exact);
                             SetCapture(hwnd);
                             return;
                         }
@@ -1103,6 +1140,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(rh) = app.layout.trim_right_handle {
                         if point_in_rect(pt, expand_rect(rh, 6.0)) {
                             app.dragging = DragHandle::TrimEnd;
+                            request_preview(app, PreviewKind::Exact);
                             SetCapture(hwnd);
                             return;
                         }
@@ -1177,8 +1215,11 @@ unsafe extern "system" fn wnd_proc(
             with_app(|app| {
                 {
                     if app.dragging != DragHandle::None {
+                        // Keep showing the handle's frame, now the exact one.
+                        app.handle_hover = app.dragging;
                         app.dragging = DragHandle::None;
                         let _ = ReleaseCapture();
+                        request_preview(app, PreviewKind::Exact);
                     }
                 }
             });
@@ -1249,6 +1290,7 @@ unsafe extern "system" fn wnd_proc(
                         view,
                         hover_action: app.hover_action,
                         status_banner: banner,
+                        trim_preview: active_handle(app),
                     };
                     app.layout = app.renderer.render(hwnd, &snap);
                 }
@@ -1424,6 +1466,62 @@ fn update_trim_drag(app: &mut AppState, mouse_x: f32) {
     }
 }
 
+/// The trim handle whose frame the Review screen shows: the dragged one, else the hovered one.
+fn active_handle(app: &AppState) -> Option<DragHandle> {
+    if !matches!(app.mode, AppMode::Review { .. }) {
+        return None;
+    }
+    match (app.dragging, app.handle_hover) {
+        (DragHandle::None, DragHandle::None) => None,
+        (DragHandle::None, h) => Some(h),
+        (d, _) => Some(d),
+    }
+}
+
+/// Which trim handle (if any) is under `pt`.
+fn handle_at(app: &AppState, pt: Point2F) -> DragHandle {
+    if !matches!(app.mode, AppMode::Review { .. }) {
+        return DragHandle::None;
+    }
+    let hit = |r: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>| {
+        r.is_some_and(|r| point_in_rect(pt, expand_rect(r, 6.0)))
+    };
+    if hit(app.layout.trim_left_handle) {
+        DragHandle::TrimStart
+    } else if hit(app.layout.trim_right_handle) {
+        DragHandle::TrimEnd
+    } else {
+        DragHandle::None
+    }
+}
+
+/// Ask for the frame at the active trim handle, sized for the pop-up at this window's DPI.
+fn request_preview(app: &mut AppState, kind: PreviewKind) {
+    let Some(which) = active_handle(app) else {
+        return;
+    };
+    let AppMode::Review { clip, .. } = &app.mode else {
+        return;
+    };
+    let time = match which {
+        DragHandle::TrimStart => clip.trim_start,
+        // The very last timestamp has no frame after it: step back a little.
+        _ => (clip.trim_end - 0.05).max(0.0),
+    };
+    let scale = unsafe { GetDpiForWindow(app.hwnd) }.max(96) as f32 / 96.0;
+    let (width, height) = fit_size(clip.width, clip.height, ui::PREVIEW_MAX_W * scale, ui::PREVIEW_MAX_H * scale);
+    let req = PreviewRequest {
+        video_path: clip.video_path.clone(),
+        time,
+        kind,
+        width,
+        height,
+    };
+    if let Some(p) = app.preview.as_mut() {
+        p.request(req);
+    }
+}
+
 fn handle_action(app: &mut AppState, action: ActionId) {
     // Clicking anything else while waiting for a hotkey cancels the rebind.
     if app.rebinding {
@@ -1526,6 +1624,7 @@ fn handle_action(app: &mut AppState, action: ActionId) {
                 clip.trim_end = clip.duration;
                 clip.auto_trimmed = false;
             }
+            request_preview(app, PreviewKind::Exact);
         }
         ActionId::ExportDiscordFree => start_export(app, ExportPreset::DiscordFree),
         ActionId::ExportDiscordNitro => start_export(app, ExportPreset::DiscordNitro),
@@ -1588,6 +1687,11 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             }
             app.status_banner = None;
             app.hover_action = None;
+            app.handle_hover = DragHandle::None;
+            app.renderer.clear_preview();
+            if let Some(p) = app.preview.as_mut() {
+                p.reset();
+            }
         }
     }
 }

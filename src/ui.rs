@@ -2,11 +2,14 @@
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -20,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::export::{ExportPreset, ExportResult};
 use crate::monitors::MonitorInfo;
+use crate::preview::PreviewFrame;
 use crate::recorder::RecordedClip;
 use crate::capture_target::CaptureMode;
 use crate::settings::{QualityPreset, Settings};
@@ -118,7 +122,13 @@ pub struct UiSnapshot<'a> {
     pub view: AppView<'a>,
     pub hover_action: Option<ActionId>,
     pub status_banner: Option<(&'a str, bool)>, // (message, is_error)
+    /// Review screen: show the frame at this trim handle (dragged or hovered).
+    pub trim_preview: Option<DragHandle>,
 }
+
+/// Largest trim preview pop-up, in DIPs (16:9; other shapes fit inside it).
+pub const PREVIEW_MAX_W: f32 = 224.0;
+pub const PREVIEW_MAX_H: f32 = 126.0;
 
 pub struct LayoutResult {
     pub hits: Vec<HitBox>,
@@ -176,6 +186,9 @@ pub struct Renderer {
     /// One brush reused for every shape (recoloured per call) instead of creating ~30 brushes
     /// per frame. Tied to `rt`; dropped whenever the render target is recreated.
     brush: std::cell::RefCell<Option<ID2D1SolidColorBrush>>,
+    /// Latest trim preview frame, and its D2D bitmap (made lazily; tied to `rt`).
+    preview_frame: Option<PreviewFrame>,
+    preview_bitmap: Option<ID2D1Bitmap>,
 }
 
 impl Renderer {
@@ -204,6 +217,8 @@ impl Renderer {
                 fmt_small,
                 fmt_timer,
                 brush: std::cell::RefCell::new(None),
+                preview_frame: None,
+                preview_bitmap: None,
             })
         }
     }
@@ -215,6 +230,41 @@ impl Renderer {
             let d = dpi.max(96) as f32;
             unsafe { rt.SetDpi(d, d) };
         }
+    }
+
+    pub fn set_preview_frame(&mut self, frame: PreviewFrame) {
+        self.preview_frame = Some(frame);
+        self.preview_bitmap = None;
+    }
+
+    pub fn clear_preview(&mut self) {
+        self.preview_frame = None;
+        self.preview_bitmap = None;
+    }
+
+    /// The preview bitmap for `clip`'s video, made from the stored frame if needed.
+    fn preview_bitmap_for(&mut self, rt: &ID2D1HwndRenderTarget, clip: &RecordedClip) -> Option<ID2D1Bitmap> {
+        let f = self.preview_frame.as_ref().filter(|f| f.video_path == clip.video_path)?;
+        if self.preview_bitmap.is_none() {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            self.preview_bitmap = unsafe {
+                rt.CreateBitmap(
+                    D2D_SIZE_U { width: f.width, height: f.height },
+                    Some(f.bgra.as_ptr() as *const _),
+                    f.width * 4,
+                    &props,
+                )
+            }
+            .ok();
+        }
+        self.preview_bitmap.clone()
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -252,6 +302,7 @@ impl Renderer {
             rt.SetDpi(dpi, dpi);
             self.rt = Some(rt.clone());
             *self.brush.borrow_mut() = None;
+            self.preview_bitmap = None;
             Ok(rt)
         }
     }
@@ -1230,6 +1281,36 @@ impl Renderer {
                         rect: new_r,
                         action: ActionId::NewRecording,
                     });
+
+                    // Frame preview above the dragged/hovered trim handle (drawn last: on top).
+                    if let Some(which) = snap.trim_preview {
+                        let (hx, label, t) = match which {
+                            DragHandle::TrimStart => (x1, "In", clip.trim_start),
+                            _ => (x2, "Out", clip.trim_end),
+                        };
+                        let (pw, ph) = {
+                            let (sw, sh) = (clip.width.max(1) as f32, clip.height.max(1) as f32);
+                            let k = (PREVIEW_MAX_W / sw).min(PREVIEW_MAX_H / sh);
+                            (sw * k, sh * k)
+                        };
+                        let left = (hx - pw / 2.0).clamp(pad, w - pad - pw);
+                        let bottom = track.top - 14.0;
+                        let pr = rect(left, bottom - ph, left + pw, bottom);
+                        self.fill_round_rect(&rt, expand_rect(pr, 3.0), 7.0, CARD_BORDER);
+                        match self.preview_bitmap_for(&rt, clip) {
+                            Some(bmp) => rt.DrawBitmap(&bmp, Some(&pr), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                            None => {
+                                self.fill_round_rect(&rt, pr, 4.0, TRACK_BG);
+                                self.draw_text(&rt, "Loading...", &self.fmt_small, pr, MUTED, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            }
+                        }
+                        // Tick from the pop-up down to the handle.
+                        self.fill_round_rect(&rt, rect(hx - 1.0, bottom + 3.0, hx + 1.0, track.top - 2.0), 1.0, TEXT);
+                        let tag = format!("{label}  {}", format_time(t));
+                        let tag_r = rect(pr.left + 6.0, pr.bottom - 26.0, pr.left + 104.0, pr.bottom - 6.0);
+                        self.fill_round_rect(&rt, tag_r, 5.0, rgba(0x0B, 0x0E, 0x14, 0.82));
+                        self.draw_text(&rt, &tag, &self.fmt_small, tag_r, TEXT, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
                 }
             }
 
@@ -1397,6 +1478,10 @@ unsafe fn make_format(
             windows::core::PCWSTR(loc.as_ptr()),
         )
         .map_err(|e| format!("CreateTextFormat({family}): {e}"))
+}
+
+fn expand_rect(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+    rect(r.left - by, r.top - by, r.right + by, r.bottom + by)
 }
 
 pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {

@@ -2,7 +2,7 @@
 
 > **Audience:** Implementation blueprint for Claude (or any engineer) to review and implement in 5 independent phases.
 > **Baseline:** `master` @ `1f34e88` (plus QSV Direct zero-copy in `recorder.rs`).
-> **Status (2026-12-08):** Phases 1, 2 and 3 built (see §2.4, §3.4, §4.5). Phases 4–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
+> **Status (2026-12-08):** Phases 1–4 built (see §2.4, §3.4, §4.5, §5.4). Phase 5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
 > **Next:** build Phase 1 → 4 in order. Run the §6.7 clap test (check 3) as soon as the Phase 5 `AudioRing` exists, before building the rest of Replay.
 >
 > **Constraints:** Pure native Rust + Win32 + Direct2D + DirectWrite (`windows = "0.62"`), **no new external crates** (offline-cached `windows 0.62`, `serde`, `serde_json`, `chrono` only), release binary kept tiny (< ~700 KB), 0 clippy warnings (`cargo clippy --release -- -D warnings`).
@@ -359,6 +359,13 @@ Goal: Instant visual feedback when trimming In/Out handles, with zero UI jank an
 - Record a clip with Auto-Cut enabled; verify Review immediately displays the first frame of the kept clip (not the Alt+Tab dead start).
 - Rapidly scrub `TrimStart` and `TrimEnd` back and forth; verify CPU/memory stay flat, no zombie FFmpeg processes spawn, and the displayed frame matches the final handle position.
 - Move window across DPI monitors (`WM_DPICHANGED`) while in Review; verify bitmap stays sharp and doesn't crash on render-target recreation.
+
+### 5.4 As built (2026-12-08)
+- **Changed from the plan:** no fixed preview box. At `LOGICAL_H = 640` the Review screen with a banner + "Saved" card had only ~98 DIPs spare, so the frame is a pop-up (max 224 × 126 DIPs, clip's aspect) above the trim bar, shown while a handle is dragged or hovered, with an `In 00:02.7` / `Out ...` tag and a tick down to the handle. Nothing is decoded until the user touches a handle (no frame on entering Review).
+- `src/preview.rs`: `PreviewEngine` = one worker thread + one-slot mailbox (newest request replaces an unstarted one; identical repeats skipped). `Drag` adds `-skip_frame nokey`; mouse-up and hover ask for `Exact`. Raw BGRA read to EOF; a short read is dropped. No `-hwaccel` (≈0.3 s per frame incl. process start on a 1728×1080 clip either way). `kill_with_app` on each child.
+- Renderer keeps the last frame + a lazily made `ID2D1Bitmap` (dropped when the render target is recreated); frames for another clip's file are ignored. New Recording clears it.
+- Verified: dragging In across the bar showed the pop-up with the keyframe, release switched to the exact frame, at most one FFmpeg ran, none left afterwards. Not tested: DPI change while in Review, real mouse hover.
+- Known small gap: if New Recording is clicked within ~0.3 s of a preview request, FFmpeg may still hold the raw file and its delete can fail (leaves one temp file).
 
 ---
 
