@@ -61,16 +61,16 @@ impl VideoEncoder {
 
     pub fn quality_args(self, quality: QualityPreset) -> Vec<&'static str> {
         match (self, quality) {
-            (Self::Nvenc, QualityPreset::High) => vec!["-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
-            (Self::Nvenc, QualityPreset::Balanced) => vec!["-preset", "p3", "-rc", "vbr", "-cq", "25", "-b:v", "0"],
-            (Self::Amf, QualityPreset::High) => vec!["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"],
-            (Self::Amf, QualityPreset::Balanced) => vec!["-quality", "speed", "-rc", "cqp", "-qp_i", "25", "-qp_p", "25"],
-            (Self::Qsv, QualityPreset::High) => vec!["-preset", "veryfast", "-global_quality", "20"],
-            (Self::Qsv, QualityPreset::Balanced) => vec!["-preset", "veryfast", "-global_quality", "25"],
-            (Self::MediaFoundation, QualityPreset::High) => vec!["-b:v", "14M"],
-            (Self::MediaFoundation, QualityPreset::Balanced) => vec!["-b:v", "8M"],
-            (Self::X264, QualityPreset::High) => vec!["-preset", "ultrafast", "-crf", "19"],
-            (Self::X264, QualityPreset::Balanced) => vec!["-preset", "ultrafast", "-crf", "24"],
+            (Self::Nvenc, QualityPreset::High) => vec!["-preset", "p5", "-rc", "vbr", "-cq", "16", "-b:v", "0"],
+            (Self::Nvenc, QualityPreset::Balanced) => vec!["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+            (Self::Amf, QualityPreset::High) => vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "16", "-qp_p", "16"],
+            (Self::Amf, QualityPreset::Balanced) => vec!["-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21"],
+            (Self::Qsv, QualityPreset::High) => vec!["-preset", "fast", "-global_quality", "16"],
+            (Self::Qsv, QualityPreset::Balanced) => vec!["-preset", "veryfast", "-global_quality", "21"],
+            (Self::MediaFoundation, QualityPreset::High) => vec!["-b:v", "22M"],
+            (Self::MediaFoundation, QualityPreset::Balanced) => vec!["-b:v", "12M"],
+            (Self::X264, QualityPreset::High) => vec!["-preset", "superfast", "-crf", "16"],
+            (Self::X264, QualityPreset::Balanced) => vec!["-preset", "ultrafast", "-crf", "21"],
         }
     }
 }
@@ -192,25 +192,36 @@ impl ActiveRecording {
         let mic_path = dir.join(format!("mic_{stamp}.wav"));
 
         let fps = settings.fps;
-        // Compute target capture dimensions (even-aligned) and use fast multi-threaded swscale
-        // so high-DPI displays (e.g. 3200x2000) lock cleanly at 60 FPS instead of bottlenecking
-        // on single-threaded BGRA->YUV420p CPU conversion.
-        let (cap_w, cap_h, scale_expr) = match settings.resolution.max_height() {
+        // Compute target capture dimensions (even-aligned). Skip scaling entirely on Native when
+        // already even (faster + pixel-sharp), and use bicubic when downscaling so text stays crisp.
+        let (cap_w, cap_h, scale_opt) = match settings.resolution.max_height() {
             Some(max_h) if monitor.height > max_h => {
                 let h = (max_h / 2) * 2;
                 let w = (((monitor.width as f64 * h as f64) / monitor.height as f64).round() as i32 / 2) * 2;
-                (w.max(2), h.max(2), format!("scale={}:{}:flags=fast_bilinear", w.max(2), h.max(2)))
+                (w.max(2), h.max(2), Some(format!("scale={}:{}:flags=bicubic", w.max(2), h.max(2))))
             }
             _ => {
                 let w = (monitor.width / 2) * 2;
                 let h = (monitor.height / 2) * 2;
-                (w.max(2), h.max(2), "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear".to_string())
+                let need_even_crop = monitor.width % 2 != 0 || monitor.height % 2 != 0;
+                let expr = if need_even_crop {
+                    Some("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic".to_string())
+                } else {
+                    None
+                };
+                (w.max(2), h.max(2), expr)
             }
         };
-        let filter = format!(
-            "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,{scale_expr},format=yuv420p",
-            monitor.output_idx, fps
-        );
+        let filter = match scale_opt {
+            Some(scale_expr) => format!(
+                "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,{scale_expr},format=yuv420p",
+                monitor.output_idx, fps
+            ),
+            None => format!(
+                "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,format=yuv420p",
+                monitor.output_idx, fps
+            ),
+        };
         let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
@@ -255,6 +266,7 @@ impl ActiveRecording {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start FFmpeg: {e}"))?;
+        crate::util::kill_with_app(&child);
 
         let started_at = Instant::now();
 

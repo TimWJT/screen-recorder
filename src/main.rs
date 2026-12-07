@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
     SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDC_HAND, IDC_SIZEWE, IDYES, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    MB_ICONWARNING, MB_YESNO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -88,6 +88,13 @@ struct ExportJob {
     cancel: Arc<AtomicBool>,
 }
 
+/// A background stop or export thread. Closing the window waits for these (briefly) so they
+/// can kill FFmpeg and delete the clip's temp files before the process exits.
+struct Worker {
+    handle: thread::JoinHandle<()>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
 enum AppMode {
     Ready,
     Recording(ActiveRecording),
@@ -108,6 +115,7 @@ struct AppState {
     encoder: Option<VideoEncoder>,
     mode: AppMode,
     next_export_id: u64,
+    workers: Vec<Worker>,
     layout: LayoutResult,
     hover_action: Option<ActionId>,
     dragging: DragHandle,
@@ -311,6 +319,7 @@ fn main() {
                 encoder: initial_encoder,
                 mode: AppMode::Ready,
                 next_export_id: 1,
+                workers: Vec::new(),
                 layout: LayoutResult {
                     hits: Vec::new(),
                     trim_track: None,
@@ -337,6 +346,26 @@ fn main() {
         let _ = UnregisterHotKey(Some(hwnd), HK_TOGGLE_RECORD);
         if let Some(h) = instance_mutex {
             let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Cancel every export, wait (up to ~10 s) for stop/export threads to end, then delete the
+/// temp files of any recording that finished stopping meanwhile. Called on window close.
+/// If a thread overruns, the Job Object still kills its FFmpeg when the process exits.
+fn finish_workers(workers: Vec<Worker>, rx: &Receiver<WorkerMsg>) {
+    for w in &workers {
+        if let Some(c) = &w.cancel {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while workers.iter().any(|w| !w.handle.is_finished()) && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    while let Ok(ev) = rx.try_recv() {
+        if let WorkerMsg::RecordingStopped(Ok(out)) = ev {
+            out.clip.cleanup_temp_files();
         }
     }
 }
@@ -384,6 +413,7 @@ unsafe extern "system" fn wnd_proc(
             let mut need_repaint = false;
             with_app(|app| {
                 {
+                    app.workers.retain(|w| !w.handle.is_finished());
                     while let Ok(ev) = app.rx.try_recv() {
                         need_repaint = true;
                         match ev {
@@ -711,6 +741,8 @@ unsafe extern "system" fn wnd_proc(
                 let taken = cell.try_borrow_mut().ok().and_then(|mut g| g.take());
                 if let Some(app) = taken {
                     app.settings.save();
+                    // Hide first: finishing a stop or cancelling an export can take a moment.
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                     match app.mode {
                         AppMode::Recording(rec) => {
                             if let Ok(out) = rec.stop() {
@@ -718,16 +750,15 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         AppMode::Review { clip, exporting, .. } => {
-                            if let Some(job) = exporting {
-                                // Cancel the export thread; it will clean up the clip's temp files
-                                // once FFmpeg releases the file handles.
-                                job.cancel.store(true, Ordering::SeqCst);
-                            } else {
+                            // A running export's thread deletes the temp files itself once it has
+                            // killed FFmpeg (it holds them open until then); see `finish_workers`.
+                            if exporting.is_none() {
                                 clip.cleanup_temp_files();
                             }
                         }
                         AppMode::Ready | AppMode::Stopping => {}
                     }
+                    finish_workers(app.workers, &app.rx);
                 }
             });
             PostQuitMessage(0);
@@ -913,10 +944,11 @@ fn stop_recording(app: &mut AppState) {
     if let AppMode::Recording(rec) = prev {
         app.hover_action = None;
         let tx = app.tx.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let res = rec.stop();
             let _ = tx.send(WorkerMsg::RecordingStopped(res));
         });
+        app.workers.push(Worker { handle, cancel: None });
     } else {
         app.mode = prev;
     }
@@ -951,7 +983,8 @@ fn start_export(app: &mut AppState, preset: ExportPreset) {
         app.status_banner = None;
 
         let clip_clone = clip.clone();
-        thread::spawn(move || {
+        let worker_cancel = cancel.clone();
+        let handle = thread::spawn(move || {
             let result = run_export(
                 &ffmpeg,
                 enc,
@@ -968,6 +1001,10 @@ fn start_export(app: &mut AppState, preset: ExportPreset) {
                 id: export_id,
                 result,
             });
+        });
+        app.workers.push(Worker {
+            handle,
+            cancel: Some(worker_cancel),
         });
     }
 }

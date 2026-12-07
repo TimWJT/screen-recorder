@@ -1,9 +1,17 @@
 //! Small Windows & formatting helpers.
 
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -14,6 +22,42 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 pub fn hinstance() -> HINSTANCE {
     unsafe { GetModuleHandleW(None).unwrap_or_default().into() }
+}
+
+/// A Job Object that kills every process in it when this app exits (its handle is never
+/// closed, so Windows closes it when the process ends, even on a crash). Stored as usize
+/// because HANDLE isn't Sync. 0 = couldn't be created.
+fn app_job() -> Option<HANDLE> {
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let raw = *JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+            return 0;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set.is_err() {
+            let _ = CloseHandle(job);
+            return 0;
+        }
+        job.0 as usize
+    });
+    (raw != 0).then_some(HANDLE(raw as *mut core::ffi::c_void))
+}
+
+/// Make sure an FFmpeg child dies with the app, so closing mid-export or mid-recording
+/// never leaves a stray FFmpeg running (and finishing a file the user threw away).
+pub fn kill_with_app(child: &Child) {
+    if let Some(job) = app_job() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
+        }
+    }
 }
 
 /// Returns the user's Videos folder (falling back to `%USERPROFILE%\Videos` or current dir).

@@ -279,6 +279,7 @@ fn export_once(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to run FFmpeg export: {e}"))?;
+    crate::util::kill_with_app(&child);
 
     // Drain stderr on its own thread so a chatty FFmpeg can't block while we read stdout.
     let stderr_handle = child.stderr.take().map(|mut err| {
@@ -357,12 +358,12 @@ fn compute_size_limited_params(
     // Low floor so long clips can still squeeze under the cap (at 360p) instead of overshooting.
     let video_kbps = ((total_kbps * 0.96) - audio_kbps as f64).clamp(60.0, 12000.0) as u32;
 
-    // Smart adaptive downscale so long clips stay clean instead of blocky
+    // Smart adaptive downscale so long clips stay clean while short/medium clips keep crisp 1080p
     let target_h = if video_kbps < 300 {
         360
     } else if video_kbps < 500 {
         480
-    } else if video_kbps < 2800 {
+    } else if video_kbps < 1800 {
         720
     } else {
         1080
@@ -390,11 +391,17 @@ fn compute_size_limited_params(
     let maxrate = ((video_kbps as f64) * 1.15) as u32;
     let bufsize = video_kbps * 2;
 
+    let x264_preset = if duration_secs <= 45.0 {
+        "medium"
+    } else {
+        "faster"
+    };
+
     let codec_args = vec![
         "-c:v".into(),
         "libx264".into(),
         "-preset".into(),
-        "veryfast".into(),
+        x264_preset.into(),
         "-b:v".into(),
         format!("{video_kbps}k"),
         "-maxrate".into(),
