@@ -191,3 +191,16 @@ fn find_file_recursive(dir: &Path, filename: &str, depth: usize) -> Option<PathB
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_time_and_bytes() {
+        assert_eq!(format_time(83.44), "01:23.4");
+        assert_eq!(format_time(-1.0), "00:00.0");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(8 * 1024 * 1024 + 400_000), "8.4 MB");
+    }
+}

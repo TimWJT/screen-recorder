@@ -184,3 +184,37 @@ fn is_transient_shell_window(title: &str) -> bool {
         || t == "windows shell experience host"
         || t == "search"
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(left: Option<f64>, back: Option<f64>) -> FocusSummary {
+        FocusSummary {
+            started_in_recorder: true,
+            left_recorder_at: left,
+            returned_to_recorder_at: back,
+            target_title: None,
+            currently_in_target: false,
+        }
+    }
+
+    #[test]
+    fn trims_alt_tab_at_both_ends() {
+        let (s, e, cut) = summary(Some(1.0), Some(9.0)).compute_auto_trim(10.0, true);
+        assert!((s - 1.08).abs() < 1e-9 && (e - 8.88).abs() < 1e-9 && cut);
+    }
+
+    #[test]
+    fn disabled_or_tiny_clips_are_kept_whole() {
+        assert_eq!(summary(Some(1.0), Some(9.0)).compute_auto_trim(10.0, false), (0.0, 10.0, false));
+        assert_eq!(summary(Some(0.1), None).compute_auto_trim(0.5, true), (0.0, 0.5, false));
+    }
+
+    #[test]
+    fn shifting_moves_focus_times_onto_video() {
+        let s = summary(Some(1.0), Some(0.2)).shifted(0.5);
+        assert_eq!(s.left_recorder_at, Some(0.5));
+        assert_eq!(s.returned_to_recorder_at, Some(0.0));
+    }
+}

@@ -61,6 +61,9 @@ pub struct Settings {
     pub save_dir: PathBuf,
     #[serde(default)]
     pub cached_encoder: Option<String>,
+    /// Whether Intel Quick Sync worked in the last encoder probe (enables 60 fps GPU capture).
+    #[serde(default)]
+    pub cached_qsv: Option<bool>,
 }
 
 impl Default for Settings {
@@ -77,6 +80,7 @@ impl Default for Settings {
             auto_copy_discord: true,
             save_dir: default_videos_dir(),
             cached_encoder: None,
+            cached_qsv: None,
         }
     }
 }
@@ -93,24 +97,75 @@ impl Settings {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(mut s) = serde_json::from_str::<Settings>(&data) {
-                if !s.save_dir.exists() {
-                    let _ = std::fs::create_dir_all(&s.save_dir);
-                }
-                if s.fps != 30 && s.fps != 60 {
-                    s.fps = 60;
-                }
-                return s;
-            }
+        let mut s = std::fs::read_to_string(&path)
+            .map(|data| Self::from_json_lenient(&data))
+            .unwrap_or_default();
+        if !s.save_dir.exists() {
+            let _ = std::fs::create_dir_all(&s.save_dir);
         }
-        Self::default()
+        if s.fps != 30 && s.fps != 60 {
+            s.fps = 60;
+        }
+        s
     }
 
+    /// Parse settings, keeping every field that's valid: a bad or missing field falls back to
+    /// its default instead of resetting everything.
+    pub fn from_json_lenient(data: &str) -> Self {
+        if let Ok(s) = serde_json::from_str::<Settings>(data) {
+            return s;
+        }
+        let defaults = Settings::default();
+        let Ok(serde_json::Value::Object(file)) = serde_json::from_str::<serde_json::Value>(data) else {
+            return defaults;
+        };
+        let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(&defaults) else {
+            return defaults;
+        };
+        for (key, value) in file {
+            if !merged.contains_key(&key) {
+                continue;
+            }
+            let previous = merged.insert(key.clone(), value);
+            let still_ok = serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone())).is_ok();
+            if !still_ok {
+                if let Some(p) = previous {
+                    merged.insert(key, p);
+                }
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or(defaults)
+    }
+
+    /// Write to a temp file, then swap it in, so a crash mid-save can't leave a half-written
+    /// settings file.
     pub fn save(&self) {
         let path = Self::config_path();
+        let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_field_keeps_the_others() {
+        let s = Settings::from_json_lenient(r#"{"fps": 30, "quality": "Nonsense", "capture_mic": true}"#);
+        assert_eq!(s.fps, 30);
+        assert!(s.capture_mic);
+        assert_eq!(s.quality, QualityPreset::High);
+    }
+
+    #[test]
+    fn garbage_gives_defaults() {
+        let s = Settings::from_json_lenient("not json");
+        assert_eq!(s.fps, 60);
+        assert_eq!(s.resolution, CaptureResolution::P1080);
     }
 }

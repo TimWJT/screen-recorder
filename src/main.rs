@@ -38,12 +38,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_NOREPEAT, VK_F9,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_NOREPEAT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F9,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    IsIconic, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    IsIconic, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_KEYDOWN, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDC_HAND, IDC_SIZEWE, IDYES, MB_DEFBUTTON2,
     MB_ICONWARNING, MB_YESNO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
@@ -52,18 +53,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clipboard::copy_file_to_clipboard;
-use crate::export::{run_export, ExportPreset, ExportResult};
+use crate::export::{run_export, ExportPreset, ExportResult, ExportSignals};
 use crate::monitors::{enumerate_monitors, MonitorInfo};
-use crate::recorder::{detect_best_encoder, ActiveRecording, RecordedClip, StopOutcome, VideoEncoder};
+use crate::recorder::{
+    capture_plans, detect_encoders, ActiveRecording, CapturePlan, EncoderProbe, RecordedClip,
+    StopOutcome, VideoEncoder,
+};
 use crate::settings::{QualityPreset, Settings};
 use crate::ui::{
-    point_in_rect, ActionId, AppView, DragHandle, LayoutResult, Point2F, Renderer, UiSnapshot,
+    point_in_rect, ActionId, AppView, DragHandle, ExportView, LayoutResult, Point2F, Renderer,
+    UiSnapshot,
 };
 use crate::util::{find_ffmpeg, hinstance, open_in_shell, reveal_in_explorer};
 
 const WND_CLASS: PCWSTR = w!("TimWJT.ScreenRecorder.Main");
 const INSTANCE_MUTEX: PCWSTR = w!("TimWJT.ScreenRecorder.Instance");
 const TIMER_UI: usize = 1;
+/// Defined in `Win32_UI_Controls`, which this app doesn't otherwise need.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Posted by worker threads after they send a `WorkerMsg`, so the UI reacts at once without
+/// polling. The 30 Hz timer only runs while recording or exporting (live timer / progress).
+const WM_APP_WAKE: u32 = WM_APP + 1;
+/// A recording that fails this soon after starting is retried with the next capture plan.
+const EARLY_FAILURE_SECS: f64 = 6.0;
 const HK_TOGGLE_RECORD: i32 = 1;
 const LOGICAL_W: i32 = 470;
 // 600 (was 570): the Review screen with a status banner + "Saved" card overlapped the
@@ -73,7 +85,7 @@ const WINDOW_STYLE_MAIN: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
 enum WorkerMsg {
-    EncoderDetected(VideoEncoder),
+    EncoderDetected(EncoderProbe),
     RecordingStopped(Result<StopOutcome, String>),
     ExportFinished {
         id: u64,
@@ -84,15 +96,19 @@ enum WorkerMsg {
 struct ExportJob {
     id: u64,
     preset: ExportPreset,
-    progress: Arc<AtomicU32>,
-    cancel: Arc<AtomicBool>,
+    signals: ExportSignals,
+    /// Set together with `signals.cancel` when the clip is being thrown away (New Recording,
+    /// closing): the export thread then deletes the clip's temp files. Cancel Export alone
+    /// keeps the clip.
+    discard: Arc<AtomicBool>,
 }
 
 /// A background stop or export thread. Closing the window waits for these (briefly) so they
 /// can kill FFmpeg and delete the clip's temp files before the process exits.
 struct Worker {
     handle: thread::JoinHandle<()>,
-    cancel: Option<Arc<AtomicBool>>,
+    /// (cancel, discard) flags of an export thread.
+    cancel: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 enum AppMode {
@@ -113,6 +129,13 @@ struct AppState {
     monitors: Vec<MonitorInfo>,
     ffmpeg: Option<PathBuf>,
     encoder: Option<VideoEncoder>,
+    /// Intel Quick Sync usable (from the probe or its cached result).
+    qsv_ok: bool,
+    probing: bool,
+    /// Plans still to try if the current recording fails right after starting.
+    record_fallbacks: Vec<CapturePlan>,
+    timer_on: bool,
+    tracking_mouse: bool,
     mode: AppMode,
     next_export_id: u64,
     workers: Vec<Worker>,
@@ -221,21 +244,16 @@ fn main() {
     };
 
     let settings = Settings::load();
+    // Trust the cached probe result: probing NVENC takes ~2 s and wakes the discrete GPU on
+    // every launch. It is re-run if the cache is empty or a recording fails.
     let initial_encoder = settings
         .cached_encoder
         .as_deref()
         .and_then(VideoEncoder::from_ffmpeg_name);
+    let initial_qsv = settings.cached_qsv;
     let monitors = enumerate_monitors();
     let ffmpeg = find_ffmpeg();
     let (tx, rx) = mpsc::channel();
-
-    if let Some(ff) = ffmpeg.clone() {
-        let tx_enc = tx.clone();
-        thread::spawn(move || {
-            let enc = detect_best_encoder(&ff);
-            let _ = tx_enc.send(WorkerMsg::EncoderDetected(enc));
-        });
-    }
 
     unsafe {
         let hinst = hinstance();
@@ -298,8 +316,6 @@ fn main() {
         let hotkey_ok =
             RegisterHotKey(Some(hwnd), HK_TOGGLE_RECORD, MOD_NOREPEAT, VK_F9.0 as u32).is_ok();
 
-        // 30 Hz UI tick for live timer, audio meter, and worker messages
-        SetTimer(Some(hwnd), TIMER_UI, 33, None);
 
         let init_banner = if ffmpeg.is_none() {
             Some(("FFmpeg not found on PATH — install FFmpeg to record.".into(), true))
@@ -316,7 +332,12 @@ fn main() {
                 settings,
                 monitors,
                 ffmpeg,
-                encoder: initial_encoder,
+                encoder: initial_encoder.filter(|_| initial_qsv.is_some()),
+                qsv_ok: initial_qsv.unwrap_or(false),
+                probing: false,
+                record_fallbacks: Vec::new(),
+                timer_on: false,
+                tracking_mouse: false,
                 mode: AppMode::Ready,
                 next_export_id: 1,
                 workers: Vec::new(),
@@ -332,6 +353,12 @@ fn main() {
                 rx,
                 tx,
             });
+        });
+
+        with_app(|app| {
+            if app.encoder.is_none() {
+                start_probe(app);
+            }
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -355,8 +382,9 @@ fn main() {
 /// If a thread overruns, the Job Object still kills its FFmpeg when the process exits.
 fn finish_workers(workers: Vec<Worker>, rx: &Receiver<WorkerMsg>) {
     for w in &workers {
-        if let Some(c) = &w.cancel {
-            c.store(true, Ordering::SeqCst);
+        if let Some((cancel, discard)) = &w.cancel {
+            discard.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
         }
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -375,6 +403,224 @@ fn apply_capture_affinity(hwnd: HWND, hide: bool) {
         let affinity = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
         let _ = SetWindowDisplayAffinity(hwnd, affinity);
     }
+}
+
+/// Wake the UI thread after sending a `WorkerMsg` (HWND isn't Send, so it travels as isize).
+fn wake_ui(hwnd_raw: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+            WM_APP_WAKE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Probe encoders in the background; the result arrives as `WorkerMsg::EncoderDetected`.
+fn start_probe(app: &mut AppState) {
+    let Some(ff) = app.ffmpeg.clone() else {
+        return;
+    };
+    if app.probing {
+        return;
+    }
+    app.probing = true;
+    let tx = app.tx.clone();
+    let hwnd_raw = app.hwnd.0 as isize;
+    thread::spawn(move || {
+        let probe = detect_encoders(&ff);
+        let _ = tx.send(WorkerMsg::EncoderDetected(probe));
+        wake_ui(hwnd_raw);
+    });
+}
+
+/// Run the 30 Hz timer only while something on screen changes by itself (recording timer,
+/// audio meter, export progress). Idle, the app sleeps until a message arrives.
+fn sync_timer(app: &mut AppState) {
+    let want = matches!(
+        app.mode,
+        AppMode::Recording(_) | AppMode::Review { exporting: Some(_), .. }
+    );
+    if want != app.timer_on {
+        unsafe {
+            if want {
+                SetTimer(Some(app.hwnd), TIMER_UI, 33, None);
+            } else {
+                let _ = KillTimer(Some(app.hwnd), TIMER_UI);
+            }
+        }
+        app.timer_on = want;
+    }
+}
+
+/// The capture plans for the selected monitor with what's known about the encoders.
+fn plans_for(app: &AppState, monitor: &MonitorInfo) -> Vec<CapturePlan> {
+    capture_plans(app.encoder.unwrap_or(VideoEncoder::X264), app.qsv_ok, monitor)
+}
+
+fn selected_monitor(app: &AppState) -> MonitorInfo {
+    app.monitors
+        .get(app.settings.monitor_index)
+        .or_else(|| app.monitors.first())
+        .cloned()
+        .unwrap_or_else(MonitorInfo::fallback)
+}
+
+/// Handle finished background work and live recording checks. Called on every timer tick
+/// and whenever a worker wakes the UI. Returns whether to repaint.
+fn pump(app: &mut AppState) -> bool {
+    let mut need_repaint = false;
+    app.workers.retain(|w| !w.handle.is_finished());
+    while let Ok(ev) = app.rx.try_recv() {
+        need_repaint = true;
+        match ev {
+            WorkerMsg::EncoderDetected(probe) => {
+                app.probing = false;
+                app.encoder = Some(probe.best);
+                app.qsv_ok = probe.qsv;
+                let name = probe.best.ffmpeg_name().to_string();
+                if app.settings.cached_encoder.as_deref() != Some(name.as_str())
+                    || app.settings.cached_qsv != Some(probe.qsv)
+                {
+                    app.settings.cached_encoder = Some(name);
+                    app.settings.cached_qsv = Some(probe.qsv);
+                    app.settings.save();
+                }
+            }
+            WorkerMsg::RecordingStopped(res) => {
+                if matches!(app.mode, AppMode::Stopping) {
+                    match res {
+                        Ok(StopOutcome { clip, warnings }) => {
+                            app.status_banner = if warnings.is_empty() {
+                                None
+                            } else {
+                                Some((warnings.join(" "), true))
+                            };
+                            app.hover_action = None;
+                            app.mode = AppMode::Review {
+                                clip,
+                                exporting: None,
+                                last_export: None,
+                            };
+                        }
+                        Err(e) => {
+                            app.status_banner = Some((e, true));
+                            app.mode = AppMode::Ready;
+                        }
+                    }
+                } else if let Ok(out) = res {
+                    // Stale stop after window already moved on: clean up temp files.
+                    out.clip.cleanup_temp_files();
+                }
+            }
+            WorkerMsg::ExportFinished { id, result } => {
+                if let AppMode::Review {
+                    exporting,
+                    last_export,
+                    ..
+                } = &mut app.mode
+                {
+                    // Ignore stale completions from cancelled/previous exports.
+                    if exporting.as_ref().map(|j| j.id) != Some(id) {
+                        continue;
+                    }
+                    let was_cancelled = exporting
+                        .as_ref()
+                        .is_some_and(|j| j.signals.cancel.load(Ordering::Relaxed));
+                    *exporting = None;
+                    match result {
+                        Ok(er) => {
+                            let mut copied = false;
+                            let mut copy_err = None;
+                            if app.settings.auto_copy_discord {
+                                match copy_file_to_clipboard(app.hwnd, &er.output_path) {
+                                    Ok(()) => copied = true,
+                                    Err(e) => copy_err = Some(e),
+                                }
+                            }
+                            let name = er
+                                .output_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            app.status_banner = Some(match copy_err {
+                                Some(e) => (format!("Exported to {name}. {e}"), true),
+                                None if copied => {
+                                    ("Copied to clipboard — press Ctrl+V in Discord!".to_string(), false)
+                                }
+                                None => (format!("Exported to {name}"), false),
+                            });
+                            *last_export = Some(er);
+                        }
+                        Err(_) if was_cancelled => {
+                            app.status_banner = Some(("Export cancelled. The clip is still here.".into(), false));
+                        }
+                        Err(e) => {
+                            app.status_banner = Some((e, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // FFmpeg died mid-recording (bad monitor, encoder error...).
+    let failed = match &mut app.mode {
+        AppMode::Recording(rec) => rec.poll_failure().map(|e| (e, rec.elapsed_secs())),
+        _ => None,
+    };
+    if let Some((err, elapsed)) = failed {
+        let partial = match std::mem::replace(&mut app.mode, AppMode::Ready) {
+            AppMode::Recording(rec) => rec.stop().ok(),
+            _ => None,
+        };
+        need_repaint = true;
+        let early = elapsed < EARLY_FAILURE_SECS;
+        if let Some(out) = partial {
+            if early {
+                out.clip.cleanup_temp_files();
+            } else {
+                // Capture broke partway (UAC prompt, lock screen, driver reset): keep what was
+                // recorded instead of throwing it away.
+                app.status_banner = Some((format!("{err} What was recorded before that is kept."), true));
+                app.mode = AppMode::Review {
+                    clip: out.clip,
+                    exporting: None,
+                    last_export: None,
+                };
+                sync_timer(app);
+                return need_repaint;
+            }
+        }
+        if early && !app.record_fallbacks.is_empty() {
+            // This capture path doesn't work here: quietly try the next one.
+            let next = app.record_fallbacks.remove(0);
+            let rest = std::mem::take(&mut app.record_fallbacks);
+            start_recording_with(app, next, rest);
+            if matches!(app.mode, AppMode::Recording(_)) {
+                app.status_banner = Some((
+                    format!("Switched to {} capture (the faster one failed here).", next.describe()),
+                    false,
+                ));
+            }
+        } else {
+            app.status_banner = Some((err, true));
+            // The cached encoder may be stale (driver update, GPU switched off): probe again.
+            if early {
+                start_probe(app);
+            }
+        }
+    }
+
+    match &app.mode {
+        AppMode::Recording(_) => need_repaint = true,
+        AppMode::Review { exporting: Some(_), .. } => need_repaint = true,
+        _ => {}
+    }
+    sync_timer(app);
+    need_repaint
 }
 
 fn to_dip(hwnd: HWND, px: i32) -> f32 {
@@ -410,118 +656,51 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_TIMER if wparam.0 == TIMER_UI => {
-            let mut need_repaint = false;
+            if with_app(pump).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_WAKE => {
+            if with_app(pump).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+            with_app(|app| handle_action(app, ActionId::CancelExport));
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE => {
+            // A screen was plugged in, unplugged or changed resolution.
             with_app(|app| {
-                {
-                    app.workers.retain(|w| !w.handle.is_finished());
-                    while let Ok(ev) = app.rx.try_recv() {
-                        need_repaint = true;
-                        match ev {
-                            WorkerMsg::EncoderDetected(enc) => {
-                                app.encoder = Some(enc);
-                                let name = enc.ffmpeg_name().to_string();
-                                if app.settings.cached_encoder.as_deref() != Some(name.as_str()) {
-                                    app.settings.cached_encoder = Some(name);
-                                    app.settings.save();
-                                }
-                            }
-                            WorkerMsg::RecordingStopped(res) => {
-                                if matches!(app.mode, AppMode::Stopping) {
-                                    match res {
-                                        Ok(StopOutcome { clip, warnings }) => {
-                                            app.status_banner = if warnings.is_empty() {
-                                                None
-                                            } else {
-                                                Some((warnings.join(" "), true))
-                                            };
-                                            app.hover_action = None;
-                                            app.mode = AppMode::Review {
-                                                clip,
-                                                exporting: None,
-                                                last_export: None,
-                                            };
-                                        }
-                                        Err(e) => {
-                                            app.status_banner = Some((e, true));
-                                            app.mode = AppMode::Ready;
-                                        }
-                                    }
-                                } else if let Ok(out) = res {
-                                    // Stale stop after window already moved on: clean up temp files.
-                                    out.clip.cleanup_temp_files();
-                                }
-                            }
-                            WorkerMsg::ExportFinished { id, result } => {
-                                if let AppMode::Review {
-                                    exporting,
-                                    last_export,
-                                    ..
-                                } = &mut app.mode
-                                {
-                                    // Ignore stale completions from cancelled/previous exports.
-                                    if exporting.as_ref().map(|j| j.id) != Some(id) {
-                                        continue;
-                                    }
-                                    *exporting = None;
-                                    match result {
-                                        Ok(er) => {
-                                            let mut copied = false;
-                                            if app.settings.auto_copy_discord {
-                                                copied = copy_file_to_clipboard(
-                                                    app.hwnd,
-                                                    &er.output_path,
-                                                )
-                                                .is_ok();
-                                            }
-                                            let msg = if copied {
-                                                "Copied to clipboard — press Ctrl+V in Discord!"
-                                                    .to_string()
-                                            } else {
-                                                format!(
-                                                    "Exported to {}",
-                                                    er.output_path
-                                                        .file_name()
-                                                        .and_then(|n| n.to_str())
-                                                        .unwrap_or("file")
-                                                )
-                                            };
-                                            app.status_banner = Some((msg, false));
-                                            *last_export = Some(er);
-                                        }
-                                        Err(e) => {
-                                            app.status_banner = Some((e, true));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // FFmpeg died mid-recording (bad monitor, encoder error...): say so now.
-                    let failed = match &mut app.mode {
-                        AppMode::Recording(rec) => rec.poll_failure(),
-                        _ => None,
-                    };
-                    if let Some(err) = failed {
-                        if let AppMode::Recording(rec) =
-                            std::mem::replace(&mut app.mode, AppMode::Ready)
-                        {
-                            if let Ok(out) = rec.stop() {
-                                out.clip.cleanup_temp_files();
-                            }
-                        }
-                        app.status_banner = Some((err, true));
-                        need_repaint = true;
-                    }
-
-                    match &app.mode {
-                        AppMode::Recording(_) => need_repaint = true,
-                        AppMode::Review { exporting: Some(_), .. } => need_repaint = true,
-                        _ => {}
-                    }
+                if !matches!(app.mode, AppMode::Recording(_)) {
+                    app.monitors = enumerate_monitors();
                 }
             });
-            if need_repaint {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            // Mouse capture taken away mid-drag (e.g. Alt+Tab): end the trim drag.
+            with_app(|app| app.dragging = DragHandle::None);
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            let mut repaint = false;
+            with_app(|app| {
+                app.tracking_mouse = false;
+                if app.hover_action.take().is_some() {
+                    repaint = true;
+                }
+            });
+            if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
@@ -535,6 +714,7 @@ unsafe extern "system" fn wnd_proc(
                         AppMode::Recording(_) => stop_recording(app),
                         AppMode::Stopping | AppMode::Review { .. } => {}
                     }
+                    sync_timer(app);
                 }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -546,6 +726,15 @@ unsafe extern "system" fn wnd_proc(
             let mut repaint = false;
             with_app(|app| {
                 {
+                    if !app.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        app.tracking_mouse = TrackMouseEvent(&mut tme).is_ok();
+                    }
                     if app.dragging != DragHandle::None {
                         update_trim_drag(app, pt.x);
                         repaint = true;
@@ -626,13 +815,17 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         handle_action(app, action);
+                        sync_timer(app);
                         repaint = true;
                     }
                 }
             });
             if let Some(q) = pending_confirm {
                 if confirm(hwnd, q) {
-                    with_app(|app| handle_action(app, ActionId::NewRecording));
+                    with_app(|app| {
+                        handle_action(app, ActionId::NewRecording);
+                        sync_timer(app);
+                    });
                     repaint = true;
                 }
             }
@@ -681,9 +874,12 @@ unsafe extern "system" fn wnd_proc(
                             last_export,
                         } => AppView::Review {
                             clip,
-                            exporting: exporting
-                                .as_ref()
-                                .map(|j| (j.preset, f32::from_bits(j.progress.load(Ordering::Relaxed)))),
+                            exporting: exporting.as_ref().map(|j| ExportView {
+                                preset: j.preset,
+                                progress: f32::from_bits(j.signals.progress.load(Ordering::Relaxed)),
+                                attempt: j.signals.attempt.load(Ordering::Relaxed),
+                                cancelling: j.signals.cancel.load(Ordering::Relaxed),
+                            }),
                             last_export: last_export.as_ref(),
                         },
                     };
@@ -693,10 +889,16 @@ unsafe extern "system" fn wnd_proc(
                         .as_ref()
                         .map(|(m, e)| (m.as_str(), *e));
 
+                    // Badge: how recording encodes right now / will encode on the chosen screen.
+                    let encoder_badge = match &app.mode {
+                        AppMode::Recording(rec) => Some(rec.plan().describe()),
+                        _ if app.encoder.is_none() => None,
+                        _ => plans_for(app, &selected_monitor(app)).first().map(|p| p.describe()),
+                    };
                     let snap = UiSnapshot {
                         settings: &app.settings,
                         monitors: &app.monitors,
-                        encoder: app.encoder,
+                        encoder_badge,
                         ffmpeg_found: app.ffmpeg.is_some(),
                         view,
                         hover_action: app.hover_action,
@@ -862,6 +1064,15 @@ fn handle_action(app: &mut AppState, action: ActionId) {
         ActionId::ExportDiscordFree => start_export(app, ExportPreset::DiscordFree),
         ActionId::ExportDiscordNitro => start_export(app, ExportPreset::DiscordNitro),
         ActionId::ExportFullQuality => start_export(app, ExportPreset::FullQuality),
+        ActionId::CancelExport => {
+            if let AppMode::Review {
+                exporting: Some(job),
+                ..
+            } = &app.mode
+            {
+                job.signals.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         ActionId::CopyLastExport => {
             if let AppMode::Review {
                 last_export: Some(res),
@@ -903,7 +1114,8 @@ fn handle_action(app: &mut AppState, action: ActionId) {
                 if let Some(job) = exporting {
                     // Signal cancellation; the export worker kills FFmpeg and deletes temp files
                     // safely once file handles are closed.
-                    job.cancel.store(true, Ordering::SeqCst);
+                    job.discard.store(true, Ordering::SeqCst);
+                    job.signals.cancel.store(true, Ordering::SeqCst);
                 } else {
                     clip.cleanup_temp_files();
                 }
@@ -915,26 +1127,41 @@ fn handle_action(app: &mut AppState, action: ActionId) {
 }
 
 fn start_recording(app: &mut AppState) {
-    let Some(ffmpeg) = app.ffmpeg.clone() else {
+    if app.ffmpeg.is_none() {
         app.status_banner = Some(("FFmpeg is required to record.".into(), true));
         return;
-    };
-    let enc = app.encoder.unwrap_or(VideoEncoder::X264);
-    let monitor = app
-        .monitors
-        .get(app.settings.monitor_index)
-        .or_else(|| app.monitors.first())
-        .cloned()
-        .unwrap_or_else(MonitorInfo::fallback);
+    }
+    // Screens may have been plugged in or out since the list was read.
+    app.monitors = enumerate_monitors();
+    if app.settings.monitor_index >= app.monitors.len() {
+        app.settings.monitor_index = 0;
+    }
+    let mut plans = plans_for(app, &selected_monitor(app));
+    let first = plans.remove(0);
+    start_recording_with(app, first, plans);
+}
 
-    match ActiveRecording::start(&ffmpeg, enc, &monitor, &app.settings, app.hwnd) {
-        Ok(rec) => {
-            app.status_banner = None;
-            app.hover_action = None;
-            app.mode = AppMode::Recording(rec);
-        }
-        Err(e) => {
-            app.status_banner = Some((e, true));
+/// Start recording with `plan`; `fallbacks` are tried in order if it fails straight away.
+fn start_recording_with(app: &mut AppState, plan: CapturePlan, mut fallbacks: Vec<CapturePlan>) {
+    let Some(ffmpeg) = app.ffmpeg.clone() else {
+        return;
+    };
+    let monitor = selected_monitor(app);
+    let mut plan = plan;
+    loop {
+        match ActiveRecording::start(&ffmpeg, plan, &monitor, &app.settings, app.hwnd) {
+            Ok(rec) => {
+                app.status_banner = None;
+                app.hover_action = None;
+                app.record_fallbacks = fallbacks;
+                app.mode = AppMode::Recording(rec);
+                return;
+            }
+            Err(e) if fallbacks.is_empty() => {
+                app.status_banner = Some((e, true));
+                return;
+            }
+            Err(_) => plan = fallbacks.remove(0),
         }
     }
 }
@@ -944,9 +1171,11 @@ fn stop_recording(app: &mut AppState) {
     if let AppMode::Recording(rec) = prev {
         app.hover_action = None;
         let tx = app.tx.clone();
+        let hwnd_raw = app.hwnd.0 as isize;
         let handle = thread::spawn(move || {
             let res = rec.stop();
             let _ = tx.send(WorkerMsg::RecordingStopped(res));
+            wake_ui(hwnd_raw);
         });
         app.workers.push(Worker { handle, cancel: None });
     } else {
@@ -972,39 +1201,37 @@ fn start_export(app: &mut AppState, preset: ExportPreset) {
         if exporting.is_some() {
             return;
         }
-        let progress = Arc::new(AtomicU32::new(0));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let signals = ExportSignals {
+            progress: Arc::new(AtomicU32::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            attempt: Arc::new(AtomicU32::new(1)),
+        };
+        let discard = Arc::new(AtomicBool::new(false));
         *exporting = Some(ExportJob {
             id: export_id,
             preset,
-            progress: progress.clone(),
-            cancel: cancel.clone(),
+            signals: signals.clone(),
+            discard: discard.clone(),
         });
         app.status_banner = None;
 
         let clip_clone = clip.clone();
-        let worker_cancel = cancel.clone();
+        let worker_flags = (signals.cancel.clone(), discard.clone());
+        let hwnd_raw = app.hwnd.0 as isize;
         let handle = thread::spawn(move || {
-            let result = run_export(
-                &ffmpeg,
-                enc,
-                &clip_clone,
-                &save_dir,
-                preset,
-                progress,
-                cancel.clone(),
-            );
-            if cancel.load(Ordering::Relaxed) {
+            let result = run_export(&ffmpeg, enc, &clip_clone, &save_dir, preset, &signals);
+            if discard.load(Ordering::Relaxed) {
                 clip_clone.cleanup_temp_files();
             }
             let _ = tx.send(WorkerMsg::ExportFinished {
                 id: export_id,
                 result,
             });
+            wake_ui(hwnd_raw);
         });
         app.workers.push(Worker {
             handle,
-            cancel: Some(worker_cancel),
+            cancel: Some(worker_flags),
         });
     }
 }

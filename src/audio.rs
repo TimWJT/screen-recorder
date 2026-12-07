@@ -45,7 +45,21 @@ struct CaptureResult {
     bytes: u64,
     /// Seconds between the recording's reference instant and the first audio frame.
     start_offset: f64,
+    /// Something went wrong partway (device unplugged, disk full, file too long). The audio
+    /// up to that point is kept and the rest is silence or cut.
+    problem: Option<String>,
 }
+
+/// What [`AudioCapture::stop`] returns.
+pub struct AudioStop {
+    /// The WAV file and the audio start offset (seconds after the reference instant).
+    pub file: Option<(PathBuf, f64)>,
+    /// Why audio is missing or incomplete, in plain words, if it is.
+    pub problem: Option<String>,
+}
+
+/// A WAV's data size field is 32-bit: stop writing before 4 GiB (about 6 hours at 48 kHz).
+const WAV_MAX_DATA_BYTES: u64 = (u32::MAX as u64 - 64) / 4 * 4;
 
 impl AudioCapture {
     /// `reference` is the instant the video recording was started; the returned offset in
@@ -75,20 +89,27 @@ impl AudioCapture {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
-    /// Stop capture, finalize WAV header, and return the output path plus the audio start
-    /// offset (seconds after the reference instant) if any audio was written.
-    pub fn stop(mut self) -> Option<(PathBuf, f64)> {
+    /// Stop capture, finalize the WAV header, and say what was recorded.
+    pub fn stop(mut self) -> AudioStop {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            if let Ok(Ok(res)) = h.join() {
-                if res.bytes > 0 {
-                    return Some((self.path, res.start_offset));
-                }
+        let outcome = match self.handle.take().map(|h| h.join()) {
+            Some(Ok(Ok(res))) if res.bytes > 0 => {
+                return AudioStop {
+                    file: Some((self.path, res.start_offset)),
+                    problem: res.problem,
+                };
             }
-        }
+            Some(Ok(Ok(res))) => res.problem.or_else(|| Some("no sound data arrived".into())),
+            Some(Ok(Err(e))) => Some(e),
+            Some(Err(_)) => Some("the audio thread crashed".into()),
+            None => None,
+        };
         // Nothing usable: don't leave an empty/partial WAV behind in %TEMP%.
         let _ = std::fs::remove_file(&self.path);
-        None
+        AudioStop {
+            file: None,
+            problem: outcome,
+        }
     }
 }
 
@@ -127,9 +148,12 @@ fn run_capture_inner(
             AudioSource::Microphone => (eCapture, 0),
         };
 
-        let device = enumerator
-            .GetDefaultAudioEndpoint(flow, eConsole)
-            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(|_| {
+            match source {
+                AudioSource::SystemLoopback => "no audio output device is set up".to_string(),
+                AudioSource::Microphone => "no microphone found".to_string(),
+            }
+        })?;
 
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -171,6 +195,13 @@ fn run_capture_inner(
             .map_err(|e| format!("Write WAV header: {e}"))?;
 
         client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
+        let mut problem: Option<String> = None;
+        // After the device goes away (unplugged, default device switched) WASAPI only returns
+        // AUDCLNT_E_DEVICE_INVALIDATED. Keep padding silence so the WAV stays in step with the
+        // video, and say so afterwards instead of silently recording nothing.
+        let mut device_lost = false;
+        // Stop writing after a disk error or at the WAV size limit.
+        let mut writing = true;
 
         let start_time = Instant::now();
         let start_offset = start_time.saturating_duration_since(reference).as_secs_f64();
@@ -179,8 +210,14 @@ fn run_capture_inner(
 
         while !stop.load(Ordering::Relaxed) {
             let mut got_packet = false;
-            loop {
-                let packet_len = capture.GetNextPacketSize().unwrap_or(0);
+            while !device_lost {
+                let packet_len = match capture.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        device_lost = true;
+                        break;
+                    }
+                };
                 if packet_len == 0 {
                     break;
                 }
@@ -194,6 +231,7 @@ fn run_capture_inner(
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
                     .is_err()
                 {
+                    device_lost = true;
                     break;
                 }
 
@@ -260,9 +298,8 @@ fn run_capture_inner(
 
                 let _ = capture.ReleaseBuffer(num_frames);
 
-                if !pcm_buf.is_empty() {
-                    let _ = writer.write_all(&pcm_buf);
-                    total_frames_written += num_frames as u64;
+                if !pcm_buf.is_empty() && writing {
+                    write_frames(&mut writer, &pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
                 }
 
                 // Smooth level meter update
@@ -271,14 +308,15 @@ fn run_capture_inner(
                 level.store(smoothed.to_bits(), Ordering::Relaxed);
             }
 
-            // If WASAPI loopback is idle (no audio playing), pad silence to stay locked to wall clock!
-            if !got_packet {
+            // If WASAPI loopback is idle (no audio playing) or the device is gone, pad silence to
+            // stay locked to wall clock.
+            if !got_packet && writing {
                 let expected = (start_time.elapsed().as_secs_f64() * sample_rate as f64) as u64;
                 if expected > total_frames_written + (sample_rate as u64 / 50) {
                     let missing = (expected - total_frames_written).min(sample_rate as u64 / 20);
-                    let zeros = vec![0u8; missing as usize * 4];
-                    let _ = writer.write_all(&zeros);
-                    total_frames_written += missing;
+                    pcm_buf.clear();
+                    pcm_buf.resize(missing as usize * 4, 0);
+                    write_frames(&mut writer, &pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
                 }
                 let prev = f32::from_bits(level.load(Ordering::Relaxed));
                 level.store((prev * 0.85).to_bits(), Ordering::Relaxed);
@@ -290,17 +328,50 @@ fn run_capture_inner(
         }
 
         let _ = client.Stop();
+        if device_lost && problem.is_none() {
+            let at = total_frames_written as f64 / sample_rate.max(1) as f64;
+            problem = Some(format!(
+                "the audio device was unplugged or switched at {}; the rest is silent",
+                crate::util::format_time(at)
+            ));
+        }
         let data_bytes = total_frames_written * 4;
         writer.flush().map_err(|e| format!("Flush WAV: {e}"))?;
         let mut inner = writer.into_inner().map_err(|e| format!("Into inner WAV: {e}"))?;
         inner.seek(SeekFrom::Start(0)).map_err(|e| format!("Seek WAV: {e}"))?;
-        write_wav_header(&mut inner, sample_rate, out_channels, out_bits, data_bytes as u32)
+        write_wav_header(&mut inner, sample_rate, out_channels, out_bits, data_bytes.min(WAV_MAX_DATA_BYTES) as u32)
             .map_err(|e| format!("Finalize WAV header: {e}"))?;
         let _ = inner.flush();
         Ok(CaptureResult {
             bytes: data_bytes,
             start_offset,
+            problem,
         })
+    }
+}
+
+/// Append 16-bit stereo frames, counting only what was really written. Stops (and records
+/// why) on a disk error or at the WAV size limit.
+fn write_frames<W: Write>(
+    w: &mut W,
+    pcm: &[u8],
+    total_frames: &mut u64,
+    writing: &mut bool,
+    problem: &mut Option<String>,
+) {
+    let room = WAV_MAX_DATA_BYTES.saturating_sub(*total_frames * 4) as usize;
+    let take = pcm.len().min(room) / 4 * 4;
+    if take > 0 {
+        if let Err(e) = w.write_all(&pcm[..take]) {
+            *writing = false;
+            *problem = Some(format!("couldn't write the audio file ({e}); audio stops there"));
+            return;
+        }
+        *total_frames += take as u64 / 4;
+    }
+    if take < pcm.len() {
+        *writing = false;
+        *problem = Some("the recording passed the audio file's 6-hour limit; audio stops there".into());
     }
 }
 
@@ -344,4 +415,47 @@ fn write_wav_header<W: Write>(
     w.write_all(b"data")?;
     w.write_all(&data_size.to_le_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_header_is_44_bytes_with_sizes() {
+        let mut out = Vec::new();
+        write_wav_header(&mut out, 48_000, 2, 16, 1000).unwrap();
+        assert_eq!(out.len(), 44);
+        assert_eq!(&out[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 1036);
+        assert_eq!(u32::from_le_bytes(out[28..32].try_into().unwrap()), 192_000);
+        assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 1000);
+    }
+
+    #[test]
+    fn writing_stops_at_the_size_limit() {
+        let mut sink = std::io::sink();
+        let mut frames = WAV_MAX_DATA_BYTES / 4 - 1;
+        let (mut writing, mut problem) = (true, None);
+        write_frames(&mut sink, &[0u8; 16], &mut frames, &mut writing, &mut problem);
+        assert_eq!(frames, WAV_MAX_DATA_BYTES / 4);
+        assert!(!writing && problem.is_some());
+    }
+
+    #[test]
+    fn disk_errors_stop_writing_and_count_nothing() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut frames, mut writing, mut problem) = (0u64, true, None);
+        write_frames(&mut Full, &[0u8; 16], &mut frames, &mut writing, &mut problem);
+        assert_eq!(frames, 0);
+        assert!(!writing && problem.unwrap().contains("disk full"));
+    }
 }

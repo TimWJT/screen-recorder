@@ -46,9 +46,18 @@ pub fn copy_file_to_clipboard(hwnd: HWND, path: &Path) -> Result<(), String> {
         );
         let _ = GlobalUnlock(hmem);
 
-        if OpenClipboard(Some(hwnd)).is_err() {
+        // Clipboard History, Discord and browsers hold the clipboard briefly; retry for ~100 ms.
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(Some(hwnd)).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        if !opened {
             let _ = GlobalFree(Some(hmem));
-            return Err("OpenClipboard failed".into());
+            return Err("Couldn't copy: another app is using the clipboard. Try Copy again.".into());
         }
         let _ = EmptyClipboard();
         let res = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0)));

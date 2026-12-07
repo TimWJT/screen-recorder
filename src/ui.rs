@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::export::{ExportPreset, ExportResult};
 use crate::monitors::MonitorInfo;
-use crate::recorder::{RecordedClip, VideoEncoder};
+use crate::recorder::RecordedClip;
 use crate::settings::{QualityPreset, Settings};
 use crate::util::{format_bytes, format_time};
 
@@ -42,6 +42,7 @@ pub enum ActionId {
     ExportDiscordFree,
     ExportDiscordNitro,
     ExportFullQuality,
+    CancelExport,
     CopyLastExport,
     PlayLastExport,
     RevealLastExport,
@@ -72,15 +73,26 @@ pub enum AppView<'a> {
     Stopping,
     Review {
         clip: &'a RecordedClip,
-        exporting: Option<(ExportPreset, f32)>,
+        exporting: Option<ExportView>,
         last_export: Option<&'a ExportResult>,
     },
+}
+
+/// A running export, as the Review screen shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportView {
+    pub preset: ExportPreset,
+    pub progress: f32,
+    /// 1-based; above 1 means a Discord export is being redone at a lower bitrate.
+    pub attempt: u32,
+    pub cancelling: bool,
 }
 
 pub struct UiSnapshot<'a> {
     pub settings: &'a Settings,
     pub monitors: &'a [MonitorInfo],
-    pub encoder: Option<VideoEncoder>,
+    /// Header badge for how recording will encode (`None` while still probing).
+    pub encoder_badge: Option<&'static str>,
     pub ffmpeg_found: bool,
     pub view: AppView<'a>,
     pub hover_action: Option<ActionId>,
@@ -140,6 +152,9 @@ pub struct Renderer {
     fmt_body_bold: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_timer: IDWriteTextFormat,
+    /// One brush reused for every shape (recoloured per call) instead of creating ~30 brushes
+    /// per frame. Tied to `rt`; dropped whenever the render target is recreated.
+    brush: std::cell::RefCell<Option<ID2D1SolidColorBrush>>,
 }
 
 impl Renderer {
@@ -167,6 +182,7 @@ impl Renderer {
                 fmt_body_bold,
                 fmt_small,
                 fmt_timer,
+                brush: std::cell::RefCell::new(None),
             })
         }
     }
@@ -214,6 +230,7 @@ impl Renderer {
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
             rt.SetDpi(dpi, dpi);
             self.rt = Some(rt.clone());
+            *self.brush.borrow_mut() = None;
             Ok(rt)
         }
     }
@@ -254,10 +271,8 @@ impl Renderer {
             // Encoder badge
             let badge_text = if !snap.ffmpeg_found {
                 "FFmpeg Missing"
-            } else if let Some(enc) = snap.encoder {
-                enc.badge()
             } else {
-                "Probing GPU..."
+                snap.encoder_badge.unwrap_or("Probing GPU...")
             };
             let badge_bg = if !snap.ffmpeg_found { RED_DIM } else { GREEN_DIM };
             let badge_fg = if !snap.ffmpeg_found { RED } else { GREEN };
@@ -764,19 +779,27 @@ impl Renderer {
                     y += 180.0;
 
                     // --- Export Card ---
-                    if let Some((preset, prog)) = exporting {
-                        let ec = rect(pad, y, w - pad, y + 110.0);
+                    if let Some(ex) = exporting {
+                        let prog = ex.progress;
+                        let ec = rect(pad, y, w - pad, y + 150.0);
                         self.draw_card(&rt, ec);
-                        let pct = (*prog * 100.0).round() as u32;
+                        let pct = (prog * 100.0).round() as u32;
+                        let title = if ex.cancelling {
+                            "Cancelling export...".to_string()
+                        } else if ex.attempt > 1 {
+                            format!("Too big, making it smaller (try {} of 3)...  {}%", ex.attempt, pct)
+                        } else {
+                            format!("Exporting {}...  {}%", ex.preset.label(), pct)
+                        };
                         self.draw_text(
                             &rt,
-                            &format!("Exporting {}...  {}%", preset.label(), pct),
+                            &title,
                             &self.fmt_body_bold,
-                            rect(pad + 16.0, y + 22.0, w - pad - 16.0, y + 48.0),
+                            rect(pad + 16.0, y + 18.0, w - pad - 16.0, y + 44.0),
                             TEXT,
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
-                        let bar = rect(pad + 24.0, y + 62.0, w - pad - 24.0, y + 78.0);
+                        let bar = rect(pad + 24.0, y + 56.0, w - pad - 24.0, y + 72.0);
                         self.fill_round_rect(&rt, bar, 8.0, TRACK_BG);
                         let fw = (bar.right - bar.left) * prog.clamp(0.02, 1.0);
                         self.fill_round_rect(
@@ -785,6 +808,23 @@ impl Renderer {
                             8.0,
                             DISCORD,
                         );
+                        if !ex.cancelling {
+                            let c_r = rect(w / 2.0 - 90.0, y + 92.0, w / 2.0 + 90.0, y + 130.0);
+                            self.draw_button(
+                                &rt,
+                                c_r,
+                                "Cancel Export (Esc)",
+                                BTN_BG,
+                                BTN_HOVER,
+                                TEXT,
+                                snap.hover_action == Some(ActionId::CancelExport),
+                                false,
+                            );
+                            layout.hits.push(HitBox {
+                                rect: c_r,
+                                action: ActionId::CancelExport,
+                            });
+                        }
                     } else {
                         // Primary: Save for Discord (10 MB)
                         let d_r = rect(pad, y, w - pad, y + 48.0);
@@ -927,6 +967,7 @@ impl Renderer {
 
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
+                *self.brush.borrow_mut() = None;
             }
         }
 
@@ -934,7 +975,14 @@ impl Renderer {
     }
 
     unsafe fn brush(&self, rt: &ID2D1HwndRenderTarget, color: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
-        rt.CreateSolidColorBrush(&color, None).ok()
+        let mut slot = self.brush.borrow_mut();
+        if let Some(b) = slot.as_ref() {
+            b.SetColor(&color);
+            return Some(b.clone());
+        }
+        let b = rt.CreateSolidColorBrush(&color, None).ok()?;
+        *slot = Some(b.clone());
+        Some(b)
     }
 
     unsafe fn fill_round_rect(&self, rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {

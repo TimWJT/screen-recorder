@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
+pub const VENDOR_INTEL: u32 = 0x8086;
 
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
@@ -23,6 +24,8 @@ pub struct MonitorInfo {
     pub adapter_idx: u32,
     /// DXGI output index on that adapter (`ddagrab=output_idx=`).
     pub output_idx: u32,
+    /// PCI vendor of that GPU (0x8086 Intel, 0x10DE NVIDIA, 0x1002 AMD; 0 = unknown).
+    pub vendor_id: u32,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -44,6 +47,7 @@ impl MonitorInfo {
             index: 0,
             adapter_idx: 0,
             output_idx: 0,
+            vendor_id: 0,
             x: 0,
             y: 0,
             width: 1920,
@@ -78,6 +82,7 @@ fn enumerate_dxgi() -> Vec<MonitorInfo> {
         };
         let mut a = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let vendor_id = adapter.GetDesc1().map(|d| d.VendorId).unwrap_or(0);
             let mut o = 0u32;
             while let Ok(output) = adapter.EnumOutputs(o) {
                 if let Ok(desc) = output.GetDesc() {
@@ -87,6 +92,7 @@ fn enumerate_dxgi() -> Vec<MonitorInfo> {
                             index: 0,
                             adapter_idx: a,
                             output_idx: o,
+                            vendor_id,
                             x: r.left,
                             y: r.top,
                             width: (r.right - r.left).max(1),
@@ -130,6 +136,7 @@ fn enumerate_gdi() -> Vec<MonitorInfo> {
                 index: 0,
                 adapter_idx: 0,
                 output_idx: idx,
+                vendor_id: 0,
                 x: r.left,
                 y: r.top,
                 width: (r.right - r.left).max(1),

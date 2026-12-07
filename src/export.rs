@@ -16,8 +16,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportPreset {
-    DiscordFree,  // <= 9.5 MB (safe under 10 MB Discord Free limit)
-    DiscordNitro, // <= 48 MB (safe under 50 MB Nitro Basic limit)
+    DiscordFree,  // aims for 9.5 MB (decimal), under Discord's 10 MB limit
+    DiscordNitro, // aims for 48 MB (decimal), under the 50 MB Nitro Basic limit
     FullQuality,  // Crisp full-res MP4
 }
 
@@ -46,6 +46,23 @@ impl ExportPreset {
             Self::FullQuality => "Full Quality",
         }
     }
+}
+
+/// Shared between the UI and an export thread.
+#[derive(Clone, Default)]
+pub struct ExportSignals {
+    /// f32 bits in `0.0..=1.0`.
+    pub progress: Arc<AtomicU32>,
+    /// Stop the export (the output file is deleted).
+    pub cancel: Arc<AtomicBool>,
+    /// 1-based attempt number; above 1 means a Discord export is being redone smaller.
+    pub attempt: Arc<AtomicU32>,
+}
+
+/// True when the trim covers the whole recording, so Full Quality can copy the video
+/// stream as-is instead of re-encoding it.
+pub fn is_untrimmed(clip: &RecordedClip) -> bool {
+    clip.trim_start <= 0.05 && clip.trim_end >= clip.duration - 0.05
 }
 
 #[derive(Debug, Clone)]
@@ -106,20 +123,22 @@ pub fn run_export(
     clip: &RecordedClip,
     save_dir: &Path,
     preset: ExportPreset,
-    progress: Arc<AtomicU32>,
-    cancel: Arc<AtomicBool>,
+    signals: &ExportSignals,
 ) -> Result<ExportResult, String> {
+    let progress = &signals.progress;
+    let cancel = &signals.cancel;
     let out_path = build_output_path(save_dir, clip, preset);
     let mut budget = 1.0f64;
     let mut last_size = 0u64;
-    for _attempt in 0..3 {
+    for attempt in 1..=3u32 {
+        signals.attempt.store(attempt, Ordering::Relaxed);
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&out_path);
             return Err("Export cancelled.".into());
         }
         progress.store(0f32.to_bits(), Ordering::Relaxed);
         let file_size = export_once(
-            ffmpeg, encoder, clip, &out_path, preset, budget, &progress, &cancel,
+            ffmpeg, encoder, clip, &out_path, preset, budget, progress, cancel,
         )?;
         last_size = file_size;
         match preset.hard_limit_bytes() {
@@ -161,6 +180,8 @@ fn export_once(
     let has_sys = clip.sys_audio_path.as_ref().map(|p| p.exists()).unwrap_or(false);
     let has_mic = clip.mic_audio_path.as_ref().map(|p| p.exists()).unwrap_or(false);
     let has_audio = has_sys || has_mic;
+    // Untrimmed Full Quality: copy the recorded H.264 stream (instant, no quality loss).
+    let copy_video = preset == ExportPreset::FullQuality && is_untrimmed(clip);
 
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -213,6 +234,7 @@ fn export_once(
 
     // Build filter_complex if mixing 2 audio tracks, plus optional video scaling for Discord
     let (v_filter, v_codec_args, audio_kbps) = match preset {
+        ExportPreset::FullQuality if copy_video => (None, vec!["-c:v".to_string(), "copy".to_string()], 192u32),
         ExportPreset::FullQuality => {
             let mut vc = vec!["-c:v".to_string(), encoder.ffmpeg_name().to_string()];
             for a in encoder.quality_args(crate::settings::QualityPreset::High) {
@@ -220,8 +242,8 @@ fn export_once(
             }
             (None, vc, 192u32)
         }
-        ExportPreset::DiscordFree => compute_size_limited_params(9.2 * budget, trim_dur, clip.height, clip.fps, has_audio),
-        ExportPreset::DiscordNitro => compute_size_limited_params(47.0 * budget, trim_dur, clip.height, clip.fps, has_audio),
+        ExportPreset::DiscordFree => compute_size_limited_params(9.5 * budget, trim_dur, clip.height, clip.fps, has_audio),
+        ExportPreset::DiscordNitro => compute_size_limited_params(48.0 * budget, trim_dur, clip.height, clip.fps, has_audio),
     };
 
     if has_sys && has_mic {
@@ -248,7 +270,9 @@ fn export_once(
     }
 
     args.extend(v_codec_args);
-    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    if !copy_video {
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    }
 
     if has_audio {
         args.extend([
@@ -329,9 +353,10 @@ fn export_once(
     Ok(std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0))
 }
 
-/// Compute libx264 ABR/VBV + adaptive resolution/FPS parameters aiming under `target_mb` (MiB).
-/// `run_export` verifies the real size afterwards. Uses `libx264 -preset veryfast` for Discord exports because software x264 has far superior
-/// bits-per-pixel quality and exact size predictability at low bitrates than hardware encoders.
+/// Compute libx264 ABR/VBV + adaptive resolution/FPS parameters aiming under `target_mb`
+/// (decimal MB, the same unit as Discord's limit and `hard_limit_bytes`). `run_export` checks
+/// the real size afterwards. Software x264 (`medium` up to 45 s, `faster` beyond) because it
+/// gives much better quality per bit and more predictable sizes than hardware encoders.
 fn compute_size_limited_params(
     target_mb: f64,
     duration_secs: f64,
@@ -339,7 +364,7 @@ fn compute_size_limited_params(
     src_fps: u32,
     has_audio: bool,
 ) -> (Option<String>, Vec<String>, u32) {
-    let total_kbits = target_mb * 1024.0 * 1024.0 * 8.0 / 1000.0;
+    let total_kbits = target_mb * 1_000_000.0 * 8.0 / 1000.0;
     let total_kbps = total_kbits / duration_secs.max(0.5);
 
     let audio_kbps = if !has_audio {
@@ -411,4 +436,40 @@ fn compute_size_limited_params(
     ];
 
     (vf, codec_args, audio_kbps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_target_is_decimal_mb() {
+        // 9.5 MB over 10 s, no audio: 9.5 * 8000 / 10 = 7600 kbps total, 96% for video.
+        let (_, args, audio) = compute_size_limited_params(9.5, 10.0, 1080, 60, false);
+        assert_eq!(audio, 0);
+        let kbps: f64 = args[args.iter().position(|a| a == "-b:v").unwrap() + 1]
+            .trim_end_matches('k')
+            .parse()
+            .unwrap();
+        assert!((kbps - 7296.0).abs() < 1.0, "got {kbps}");
+        // The whole target stays under Discord's decimal 10 MB limit.
+        assert!(kbps * 10.0 * 1000.0 / 8.0 < 10_000_000.0);
+    }
+
+    #[test]
+    fn long_clips_drop_resolution_and_fps() {
+        let (vf, _, audio) = compute_size_limited_params(9.5, 600.0, 2000, 60, true);
+        let vf = vf.unwrap();
+        assert!(vf.contains("scale=-2:360"), "{vf}");
+        assert!(vf.contains("fps=30"), "{vf}");
+        assert_eq!(audio, 48);
+    }
+
+    #[test]
+    fn slug_takes_last_title_segment() {
+        assert_eq!(sanitize_slug("My Secret Doc - Google Chrome"), "Google-Chrome");
+        assert_eq!(sanitize_slug("Valorant"), "Valorant");
+        assert_eq!(sanitize_slug("!!!"), "");
+        assert!(sanitize_slug("a very long application name that keeps going").len() <= 24);
+    }
 }

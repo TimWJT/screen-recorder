@@ -75,47 +75,137 @@ impl VideoEncoder {
     }
 }
 
-/// Probe which hardware H.264 encoder works on this PC (runs once at startup in a background thread).
-pub fn detect_best_encoder(ffmpeg: &Path) -> VideoEncoder {
+/// What the encoder probe found: the best H.264 encoder, and whether Intel Quick Sync works
+/// (needed for the GPU-only capture path, which is the only one that reaches 60 fps on a
+/// high-resolution screen driven by an Intel GPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderProbe {
+    pub best: VideoEncoder,
+    pub qsv: bool,
+}
+
+/// Probe which hardware H.264 encoders work on this PC (background thread; the result is
+/// cached in settings, so this only runs on first launch or after a recording fails).
+pub fn detect_encoders(ffmpeg: &Path) -> EncoderProbe {
     let candidates = [
         VideoEncoder::Nvenc,
         VideoEncoder::Amf,
         VideoEncoder::Qsv,
         VideoEncoder::MediaFoundation,
-        VideoEncoder::X264,
     ];
+    let mut best = VideoEncoder::X264;
+    let mut qsv = false;
     for enc in candidates {
-        let ok = Command::new(ffmpeg)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:d=0.05:r=30",
-                "-frames:v",
-                "2",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                enc.ffmpeg_name(),
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return enc;
+        if encoder_works(ffmpeg, enc) {
+            best = enc;
+            qsv = enc == VideoEncoder::Qsv;
+            break;
         }
     }
-    VideoEncoder::X264
+    if !qsv && matches!(best, VideoEncoder::Nvenc | VideoEncoder::Amf) {
+        qsv = encoder_works(ffmpeg, VideoEncoder::Qsv);
+    }
+    EncoderProbe { best, qsv }
+}
+
+fn encoder_works(ffmpeg: &Path, enc: VideoEncoder) -> bool {
+    Command::new(ffmpeg)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.05:r=30",
+            "-frames:v",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            enc.ffmpeg_name(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// How one recording attempt captures and encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturePlan {
+    pub encoder: VideoEncoder,
+    /// Keep frames on the GPU: `ddagrab -> hwmap(qsv) -> vpp_qsv -> h264_qsv`. Only for a
+    /// screen on an Intel GPU. Measured 59.6 fps at 3200x2000 vs 47.5 fps for the CPU path.
+    pub zero_copy: bool,
+}
+
+impl CapturePlan {
+    pub fn describe(self) -> &'static str {
+        if self.zero_copy {
+            "QSV Direct"
+        } else {
+            self.encoder.badge()
+        }
+    }
+}
+
+/// Recording attempts in order of preference. If FFmpeg fails in the first seconds of a
+/// recording, the app moves on to the next plan (covers GPU paths that probe fine but fail
+/// on a real screen, e.g. NVENC with a screen on a second GPU).
+pub fn capture_plans(best: VideoEncoder, qsv_ok: bool, monitor: &MonitorInfo) -> Vec<CapturePlan> {
+    let mut plans = Vec::new();
+    let even = monitor.width % 2 == 0 && monitor.height % 2 == 0;
+    if qsv_ok && even && monitor.vendor_id == crate::monitors::VENDOR_INTEL {
+        plans.push(CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true });
+    }
+    let mut add = |encoder| {
+        let p = CapturePlan { encoder, zero_copy: false };
+        if !plans.contains(&p) {
+            plans.push(p);
+        }
+    };
+    add(best);
+    if qsv_ok {
+        add(VideoEncoder::Qsv);
+    }
+    add(VideoEncoder::X264);
+    plans
+}
+
+/// Target capture size (even) and whether it differs from the screen size.
+fn capture_size(monitor: &MonitorInfo, max_height: Option<i32>) -> (i32, i32, bool) {
+    match max_height {
+        Some(max_h) if monitor.height > max_h => {
+            let h = (max_h / 2) * 2;
+            let w = (((monitor.width as f64 * h as f64) / monitor.height as f64).round() as i32 / 2) * 2;
+            (w.max(2), h.max(2), true)
+        }
+        _ => {
+            let w = ((monitor.width / 2) * 2).max(2);
+            let h = ((monitor.height / 2) * 2).max(2);
+            (w, h, w != monitor.width || h != monitor.height)
+        }
+    }
+}
+
+/// The `-filter_complex` graph for one plan.
+fn capture_filter(plan: CapturePlan, monitor: &MonitorInfo, fps: u32, w: i32, h: i32, scaled: bool) -> String {
+    let grab = format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", monitor.output_idx, fps);
+    if plan.zero_copy {
+        let size = if scaled { format!("w={w}:h={h}:") } else { String::new() };
+        format!("{grab},hwmap=derive_device=qsv,format=qsv,vpp_qsv={size}format=nv12")
+    } else if scaled {
+        format!("{grab},hwdownload,format=bgra,scale={w}:{h}:flags=bicubic,format=yuv420p")
+    } else {
+        format!("{grab},hwdownload,format=bgra,format=yuv420p")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +247,7 @@ impl RecordedClip {
 pub struct ActiveRecording {
     child: Child,
     stderr_tail: Arc<Mutex<String>>,
+    plan: CapturePlan,
     video_start: Arc<Mutex<Option<f64>>>,
     ffmpeg: PathBuf,
     video_path: PathBuf,
@@ -180,7 +271,7 @@ pub struct StopOutcome {
 impl ActiveRecording {
     pub fn start(
         ffmpeg: &Path,
-        encoder: VideoEncoder,
+        plan: CapturePlan,
         monitor: &MonitorInfo,
         settings: &Settings,
         recorder_hwnd: HWND,
@@ -192,36 +283,9 @@ impl ActiveRecording {
         let mic_path = dir.join(format!("mic_{stamp}.wav"));
 
         let fps = settings.fps;
-        // Compute target capture dimensions (even-aligned). Skip scaling entirely on Native when
-        // already even (faster + pixel-sharp), and use bicubic when downscaling so text stays crisp.
-        let (cap_w, cap_h, scale_opt) = match settings.resolution.max_height() {
-            Some(max_h) if monitor.height > max_h => {
-                let h = (max_h / 2) * 2;
-                let w = (((monitor.width as f64 * h as f64) / monitor.height as f64).round() as i32 / 2) * 2;
-                (w.max(2), h.max(2), Some(format!("scale={}:{}:flags=bicubic", w.max(2), h.max(2))))
-            }
-            _ => {
-                let w = (monitor.width / 2) * 2;
-                let h = (monitor.height / 2) * 2;
-                let need_even_crop = monitor.width % 2 != 0 || monitor.height % 2 != 0;
-                let expr = if need_even_crop {
-                    Some("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic".to_string())
-                } else {
-                    None
-                };
-                (w.max(2), h.max(2), expr)
-            }
-        };
-        let filter = match scale_opt {
-            Some(scale_expr) => format!(
-                "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,{scale_expr},format=yuv420p",
-                monitor.output_idx, fps
-            ),
-            None => format!(
-                "ddagrab=output_idx={}:framerate={}:draw_mouse=1,hwdownload,format=bgra,format=yuv420p",
-                monitor.output_idx, fps
-            ),
-        };
+        let encoder = plan.encoder;
+        let (cap_w, cap_h, scaled) = capture_size(monitor, settings.resolution.max_height());
+        let filter = capture_filter(plan, monitor, fps, cap_w, cap_h, scaled);
         let mut cmd = Command::new(ffmpeg);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
@@ -244,11 +308,13 @@ impl ActiveRecording {
                 encoder.ffmpeg_name(),
             ])
             .args(encoder.quality_args(settings.quality))
-            .args([
-                "-g",
-                &fps.to_string(),
-                "-pix_fmt",
-                "yuv420p",
+            .args(["-g", &fps.to_string()]);
+        if !plan.zero_copy {
+            // The GPU path already hands the encoder NV12 frames; forcing a pixel format there
+            // would insert a CPU conversion.
+            cmd.args(["-pix_fmt", "yuv420p"]);
+        }
+        cmd.args([
                 "-f",
                 "matroska",
                 // Live progress (written video time) on stdout, used to find when the video's
@@ -334,6 +400,7 @@ impl ActiveRecording {
         Ok(Self {
             child,
             stderr_tail,
+            plan,
             video_start,
             ffmpeg: ffmpeg.to_path_buf(),
             video_path,
@@ -369,6 +436,10 @@ impl ActiveRecording {
 
     fn ffmpeg_error(&self, prefix: &str) -> String {
         ffmpeg_error(&self.stderr_tail, prefix)
+    }
+
+    pub fn plan(&self) -> CapturePlan {
+        self.plan
     }
 
     pub fn elapsed_secs(&self) -> f64 {
@@ -414,8 +485,12 @@ impl ActiveRecording {
             }
         }
 
-        let sys_audio = self.sys_audio.take().and_then(|a| a.stop());
-        let mic_audio = self.mic_audio.take().and_then(|a| a.stop());
+        let sys_stop = self.sys_audio.take().map(|a| a.stop());
+        let mic_stop = self.mic_audio.take().map(|a| a.stop());
+        let sys_problem = sys_stop.as_ref().and_then(|a| a.problem.clone());
+        let mic_problem = mic_stop.as_ref().and_then(|a| a.problem.clone());
+        let sys_audio = sys_stop.and_then(|a| a.file);
+        let mic_audio = mic_stop.and_then(|a| a.file);
 
         if !self.video_path.exists()
             || std::fs::metadata(&self.video_path).map(|m| m.len()).unwrap_or(0) < 1024
@@ -440,11 +515,25 @@ impl ActiveRecording {
         let duration = video_duration.max(0.2);
 
         let mut warnings = Vec::new();
-        if self.wanted_sys_audio && sys_audio.is_none() {
-            warnings.push("System audio wasn't captured (no output device?).".to_string());
+        if self.wanted_sys_audio {
+            match (&sys_audio, sys_problem) {
+                (None, p) => warnings.push(format!(
+                    "System audio wasn't captured ({}).",
+                    p.unwrap_or_else(|| "no output device?".into())
+                )),
+                (Some(_), Some(p)) => warnings.push(format!("System audio: {p}.")),
+                _ => {}
+            }
         }
-        if self.wanted_mic && mic_audio.is_none() {
-            warnings.push("Microphone wasn't captured (no mic or access blocked?).".to_string());
+        if self.wanted_mic {
+            match (&mic_audio, mic_problem) {
+                (None, p) => warnings.push(format!(
+                    "Microphone wasn't captured ({}).",
+                    p.unwrap_or_else(|| "no mic, or access blocked in Windows privacy settings?".into())
+                )),
+                (Some(_), Some(p)) => warnings.push(format!("Microphone: {p}.")),
+                _ => {}
+            }
         }
 
         let (sys_audio_path, sys_audio_offset) = match sys_audio {
@@ -482,9 +571,24 @@ impl ActiveRecording {
 fn ffmpeg_error(stderr_tail: &Mutex<String>, prefix: &str) -> String {
     let tail = stderr_tail.lock().map(|t| t.clone()).unwrap_or_default();
     match first_meaningful_line(&tail) {
-        Some(line) => format!("{prefix} {line}"),
+        Some(line) => match friendly_capture_error(&line) {
+            Some(msg) => msg.to_string(),
+            None => format!("{prefix} {line}"),
+        },
         None => prefix.to_string(),
     }
+}
+
+/// Plain-English text for FFmpeg errors whose cause isn't obvious from the raw line.
+pub fn friendly_capture_error(line: &str) -> Option<&'static str> {
+    let l = line.to_ascii_lowercase();
+    if l.contains("access") && (l.contains("denied") || l.contains("lost")) {
+        // Desktop Duplication stops while a UAC prompt, the lock screen or Ctrl+Alt+Del shows.
+        return Some(
+            "Windows paused screen capture (a UAC prompt or the lock screen appeared). Start a new recording.",
+        );
+    }
+    None
 }
 
 /// Read a media file's duration from `ffmpeg -i` (works without ffprobe).
@@ -519,4 +623,69 @@ pub fn first_meaningful_line(log: &str) -> Option<String> {
         _ => line,
     };
     Some(line.chars().take(140).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(vendor_id: u32, width: i32, height: i32) -> MonitorInfo {
+        MonitorInfo {
+            vendor_id,
+            width,
+            height,
+            ..MonitorInfo::fallback()
+        }
+    }
+
+    #[test]
+    fn intel_screen_with_qsv_tries_zero_copy_first() {
+        let plans = capture_plans(VideoEncoder::Nvenc, true, &screen(0x8086, 3200, 2000));
+        assert_eq!(plans[0], CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true });
+        assert_eq!(plans[1], CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false });
+        assert_eq!(plans.last().unwrap().encoder, VideoEncoder::X264);
+    }
+
+    #[test]
+    fn no_zero_copy_without_qsv_or_on_other_gpus() {
+        for plans in [
+            capture_plans(VideoEncoder::Nvenc, false, &screen(0x8086, 1920, 1080)),
+            capture_plans(VideoEncoder::Nvenc, true, &screen(0x10DE, 1920, 1080)),
+            capture_plans(VideoEncoder::Qsv, true, &screen(0x8086, 1921, 1080)),
+        ] {
+            assert!(plans.iter().all(|p| !p.zero_copy), "{plans:?}");
+        }
+    }
+
+    #[test]
+    fn plans_have_no_duplicates() {
+        let plans = capture_plans(VideoEncoder::X264, false, &screen(0, 1920, 1080));
+        assert_eq!(plans, vec![CapturePlan { encoder: VideoEncoder::X264, zero_copy: false }]);
+    }
+
+    #[test]
+    fn capture_size_and_filters() {
+        let m = screen(0x8086, 3200, 2000);
+        assert_eq!(capture_size(&m, Some(1080)), (1728, 1080, true));
+        assert_eq!(capture_size(&m, None), (3200, 2000, false));
+        let zc = CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true };
+        assert!(capture_filter(zc, &m, 60, 1728, 1080, true).ends_with("vpp_qsv=w=1728:h=1080:format=nv12"));
+        assert!(capture_filter(zc, &m, 60, 3200, 2000, false).ends_with("vpp_qsv=format=nv12"));
+        let cpu = CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false };
+        assert!(capture_filter(cpu, &m, 60, 3200, 2000, false).contains("hwdownload"));
+    }
+
+    #[test]
+    fn first_line_strips_prefix_and_noise() {
+        let log = "\n[ddagrab @ 0000] Failed to open output\nTerminating thread\n";
+        assert_eq!(first_meaningful_line(log).unwrap(), "Failed to open output");
+        assert_eq!(first_meaningful_line("  \n"), None);
+    }
+
+    #[test]
+    fn secure_desktop_errors_are_explained() {
+        assert!(friendly_capture_error("Desktop duplication access denied").is_some());
+        assert!(friendly_capture_error("DXGI_ERROR_ACCESS_LOST").is_some());
+        assert!(friendly_capture_error("Unknown encoder").is_none());
+    }
 }
