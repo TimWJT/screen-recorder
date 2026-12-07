@@ -18,3 +18,7 @@ Requires Rust (`cargo`) and `ffmpeg.exe` on `PATH` (or next to `screen-recorder.
 cargo build --release
 .\target\release\screen-recorder.exe
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

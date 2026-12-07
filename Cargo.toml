@@ -2,7 +2,8 @@
 name = "screen-recorder"
 version = "0.1.0"
 description = "Ultra-lightweight native Windows screen recorder with Auto-Cut Alt+Tab and one-click Discord export"
-authors = ["Tim"]
+authors = ["TimWJT"]
+license = "MIT"
 edition = "2021"
 
 [dependencies]
