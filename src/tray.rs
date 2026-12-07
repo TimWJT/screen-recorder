@@ -194,7 +194,7 @@ impl Tray {
     fn tooltip(&self) -> &'static str {
         match self.kind {
             IconKind::Idle => "Screen Recorder",
-            IconKind::Recording => "Screen Recorder - recording (F9 to stop)",
+            IconKind::Recording => "Screen Recorder - recording",
         }
     }
 

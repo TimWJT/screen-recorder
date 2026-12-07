@@ -12,6 +12,7 @@ mod audio;
 mod clipboard;
 mod export;
 mod focus;
+mod hotkeys;
 mod monitors;
 mod recorder;
 mod settings;
@@ -31,7 +32,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ValidateRect};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -39,14 +40,14 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_NOREPEAT,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F9,
+    ReleaseCapture, SetCapture, TrackMouseEvent, MOD_ALT, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_DELETE, VK_ESCAPE, VK_F4, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, IsWindowVisible,
     SetMenuDefaultItem, TrackPopupMenu, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_CONTEXTMENU,
-    WM_NULL,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE,
+    WM_ACTIVATE, WM_CONTEXTMENU, WM_KEYUP, WM_NULL, WM_SYSCHAR, WM_SYSKEYDOWN,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     IsIconic, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_KEYDOWN, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
@@ -57,14 +58,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
+use crate::audio::{enumerate_audio_devices, AudioDeviceInfo, AudioSource};
 use crate::clipboard::copy_file_to_clipboard;
+use crate::hotkeys::HK_TOGGLE_RECORD;
 use crate::export::{run_export, ExportPreset, ExportResult, ExportSignals};
 use crate::monitors::{enumerate_monitors, MonitorInfo};
 use crate::recorder::{
     capture_plans, detect_encoders, ActiveRecording, CapturePlan, EncoderProbe, RecordedClip,
     StopOutcome, VideoEncoder,
 };
-use crate::settings::{QualityPreset, Settings};
+use crate::settings::{Hotkey, QualityPreset, Settings};
 use crate::tray::{IconKind, Tray, WM_APP_TRAY};
 use crate::ui::{
     point_in_rect, ActionId, AppView, DragHandle, ExportView, LayoutResult, Point2F, Renderer,
@@ -82,7 +85,6 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_WAKE: u32 = WM_APP + 1;
 /// A recording that fails this soon after starting is retried with the next capture plan.
 const EARLY_FAILURE_SECS: f64 = 6.0;
-const HK_TOGGLE_RECORD: i32 = 1;
 // Tray menu commands.
 const IDM_OPEN: u32 = 1;
 const IDM_TOGGLE_REC: u32 = 2;
@@ -130,6 +132,7 @@ struct Worker {
 
 enum AppMode {
     Ready,
+    Settings,
     Recording(ActiveRecording),
     Stopping,
     Review {
@@ -164,6 +167,11 @@ struct AppState {
     /// When the window last lost focus. Clicking the tray icon takes focus from the window
     /// before the click arrives, so this tells "was in front" apart from "was behind".
     deactivated_at: Option<std::time::Instant>,
+    /// The Settings screen is waiting for a new hotkey (the global hotkey is unregistered).
+    rebinding: bool,
+    /// Device lists for the Settings screen, read when it opens and after each pick.
+    sys_devices: Vec<AudioDeviceInfo>,
+    mic_devices: Vec<AudioDeviceInfo>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -336,15 +344,18 @@ fn main() {
         // Apply hide-from-capture affinity
         apply_capture_affinity(hwnd, settings.hide_from_capture);
 
-        // Register global F9 hotkey (fails if another app already owns F9)
-        let hotkey_ok =
-            RegisterHotKey(Some(hwnd), HK_TOGGLE_RECORD, MOD_NOREPEAT, VK_F9.0 as u32).is_ok();
+        // Register the global record hotkey (fails if another app already owns it).
+        let hotkey_ok = hotkeys::register(hwnd, HK_TOGGLE_RECORD, settings.record_hotkey);
+        let hotkey_name = hotkeys::label(settings.record_hotkey);
 
 
         let init_banner = if ffmpeg.is_none() {
             Some(("FFmpeg not found on PATH — install FFmpeg to record.".into(), true))
         } else if !hotkey_ok {
-            Some(("F9 is taken by another app — use the Start button instead.".into(), true))
+            Some((
+                format!("{hotkey_name} is taken by another app. Pick another key in Settings."),
+                true,
+            ))
         } else {
             None
         };
@@ -376,6 +387,9 @@ fn main() {
                 status_banner: init_banner,
                 tray,
                 deactivated_at: None,
+                rebinding: false,
+                sys_devices: Vec::new(),
+                mic_devices: Vec::new(),
                 rx,
                 tx,
             });
@@ -398,7 +412,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        let _ = UnregisterHotKey(Some(hwnd), HK_TOGGLE_RECORD);
+        hotkeys::unregister(hwnd, HK_TOGGLE_RECORD);
         if let Some(h) = instance_mutex {
             let _ = CloseHandle(h);
         }
@@ -456,10 +470,15 @@ fn hide_to_tray(app: &mut AppState) {
     if !app.settings.tray_hint_shown {
         app.settings.tray_hint_shown = true;
         app.settings.save();
-        app.tray.notify(
-            "Still running in the tray",
-            "F9 still starts and stops recording. Right-click the tray icon to quit.",
-        );
+        let text = if app.settings.record_hotkey.is_none() {
+            "Right-click the tray icon to record or quit.".to_string()
+        } else {
+            format!(
+                "{} still starts and stops recording. Right-click the tray icon to quit.",
+                hotkeys::label(app.settings.record_hotkey)
+            )
+        };
+        app.tray.notify("Still running in the tray", &text);
     }
 }
 
@@ -483,11 +502,16 @@ fn toggle_from_tray(app: &mut AppState) {
 /// Must be called while the app state is NOT borrowed (the menu pumps messages).
 fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
     let Some((rec_label, rec_enabled, close_to_tray, start_hidden)) = with_app(|app| {
+        let key = if app.settings.record_hotkey.is_none() {
+            String::new()
+        } else {
+            format!(" ({})", hotkeys::label(app.settings.record_hotkey))
+        };
         let (label, enabled) = match app.mode {
-            AppMode::Ready => ("Start recording (F9)", app.ffmpeg.is_some()),
-            AppMode::Recording(_) => ("Stop recording (F9)", true),
-            AppMode::Stopping => ("Finishing clip...", false),
-            AppMode::Review { .. } => ("Start recording (F9)", false),
+            AppMode::Ready | AppMode::Settings => (format!("Start recording{key}"), app.ffmpeg.is_some()),
+            AppMode::Recording(_) => (format!("Stop recording{key}"), true),
+            AppMode::Stopping => ("Finishing clip...".to_string(), false),
+            AppMode::Review { .. } => (format!("Start recording{key}"), false),
         };
         (label, enabled, app.settings.minimize_to_tray, app.settings.start_minimized)
     }) else {
@@ -498,7 +522,7 @@ fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
             return 0;
         };
         let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let rec = crate::util::wide(rec_label);
+        let rec = crate::util::wide(&rec_label);
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN as usize, w!("Show Screen Recorder"));
         let _ = AppendMenuW(
             menu,
@@ -825,11 +849,26 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-            with_app(|app| handle_action(app, ActionId::CancelExport));
-            let _ = InvalidateRect(Some(hwnd), None, false);
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            if with_app(|app| key_down(app, vk)).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+
+        // PrintScreen only sends a key-up.
+        WM_KEYUP if wparam.0 == VK_SNAPSHOT.0 as usize => {
+            if with_app(|app| app.rebinding && key_down(app, VK_SNAPSHOT.0 as u32)).unwrap_or(false) {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
+
+        // Alt+key while rebinding: no menu beep.
+        WM_SYSCHAR if with_app(|app| app.rebinding).unwrap_or(false) => LRESULT(0),
 
         WM_DISPLAYCHANGE => {
             // A screen was plugged in, unplugged or changed resolution.
@@ -865,11 +904,7 @@ unsafe extern "system" fn wnd_proc(
         WM_HOTKEY if wparam.0 as i32 == HK_TOGGLE_RECORD => {
             with_app(|app| {
                 {
-                    match &app.mode {
-                        AppMode::Ready => start_recording(app),
-                        AppMode::Recording(_) => stop_recording(app),
-                        AppMode::Stopping | AppMode::Review { .. } => {}
-                    }
+                    toggle_recording(app);
                     sync_timer(app);
                 }
             });
@@ -943,6 +978,7 @@ unsafe extern "system" fn wnd_proc(
             let pt = mouse_dip(hwnd, lparam);
             let mut repaint = false;
             let mut pending_confirm: Option<&'static str> = None;
+            let mut pending_pick: Option<(AudioSource, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F)> = None;
             with_app(|app| {
                 {
                     // Check trim handles first
@@ -961,8 +997,22 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     // Check buttons/toggles
-                    if let Some(hit) = app.layout.hits.iter().rev().find(|h| point_in_rect(pt, h.rect)) {
+                    let hit = app.layout.hits.iter().rev().find(|h| point_in_rect(pt, h.rect)).copied();
+                    if let Some(hit) = hit {
                         let action = hit.action;
+                        let source = match action {
+                            ActionId::PickSysDevice => Some(AudioSource::SystemLoopback),
+                            ActionId::PickMicDevice => Some(AudioSource::Microphone),
+                            _ => None,
+                        };
+                        if let Some(src) = source {
+                            // The menu pumps messages: show it after releasing the state borrow.
+                            if app.rebinding {
+                                cancel_rebind(app);
+                            }
+                            pending_pick = Some((src, hit.rect));
+                            return;
+                        }
                         if action == ActionId::NewRecording {
                             if let Some(q) = discard_warning(app, false) {
                                 // Ask after releasing the state borrow (MessageBox pumps messages).
@@ -976,6 +1026,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            if let Some((src, anchor)) = pending_pick {
+                run_device_menu(hwnd, src, anchor);
+                repaint = true;
+            }
             if let Some(q) = pending_confirm {
                 if confirm(hwnd, q) {
                     with_app(|app| {
@@ -1012,8 +1066,15 @@ unsafe extern "system" fn wnd_proc(
                         None
                     };
 
+                    let sys_label = device_label(&app.sys_devices, &app.settings.sys_audio_device_id);
+                    let mic_label = device_label(&app.mic_devices, &app.settings.mic_device_id);
                     let view = match &app.mode {
                         AppMode::Ready => AppView::Ready,
+                        AppMode::Settings => AppView::Settings {
+                            rebinding: app.rebinding,
+                            sys_device: &sys_label,
+                            mic_device: &mic_label,
+                        },
                         AppMode::Recording(rec) => {
                             let fs = focus_snap.as_ref().unwrap();
                             AppView::Recording {
@@ -1086,7 +1147,13 @@ unsafe extern "system" fn wnd_proc(
 
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                with_app(|app| app.deactivated_at = Some(std::time::Instant::now()));
+                with_app(|app| {
+                    app.deactivated_at = Some(std::time::Instant::now());
+                    if app.rebinding {
+                        cancel_rebind(app);
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1105,11 +1172,7 @@ unsafe extern "system" fn wnd_proc(
                         IDM_OPEN => show_and_focus(hwnd),
                         IDM_TOGGLE_REC => {
                             with_app(|app| {
-                                match &app.mode {
-                                    AppMode::Ready => start_recording(app),
-                                    AppMode::Recording(_) => stop_recording(app),
-                                    _ => {}
-                                }
+                                toggle_recording(app);
                                 sync_timer(app);
                             });
                         }
@@ -1179,7 +1242,7 @@ unsafe extern "system" fn wnd_proc(
                                 clip.cleanup_temp_files();
                             }
                         }
-                        AppMode::Ready | AppMode::Stopping => {}
+                        AppMode::Ready | AppMode::Settings | AppMode::Stopping => {}
                     }
                     finish_workers(app.workers, &app.rx);
                 }
@@ -1233,7 +1296,44 @@ fn update_trim_drag(app: &mut AppState, mouse_x: f32) {
 }
 
 fn handle_action(app: &mut AppState, action: ActionId) {
+    // Clicking anything else while waiting for a hotkey cancels the rebind.
+    if app.rebinding {
+        cancel_rebind(app);
+        if action == ActionId::RebindRecordHotkey {
+            return;
+        }
+    }
     match action {
+        ActionId::OpenSettings => {
+            if matches!(app.mode, AppMode::Ready) {
+                app.sys_devices = enumerate_audio_devices(AudioSource::SystemLoopback);
+                app.mic_devices = enumerate_audio_devices(AudioSource::Microphone);
+                app.mode = AppMode::Settings;
+                app.status_banner = None;
+                app.hover_action = None;
+            }
+        }
+        ActionId::CloseSettings => {
+            if matches!(app.mode, AppMode::Settings) {
+                app.mode = AppMode::Ready;
+                app.hover_action = None;
+            }
+        }
+        ActionId::RebindRecordHotkey => {
+            hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
+            app.rebinding = true;
+            app.status_banner = None;
+        }
+        // Handled in WM_LBUTTONDOWN (the menu must run outside the state borrow).
+        ActionId::PickSysDevice | ActionId::PickMicDevice => {}
+        ActionId::ToggleCloseToTray => {
+            app.settings.minimize_to_tray = !app.settings.minimize_to_tray;
+            app.settings.save();
+        }
+        ActionId::ToggleStartHidden => {
+            app.settings.start_minimized = !app.settings.start_minimized;
+            app.settings.save();
+        }
         ActionId::CycleMonitor => {
             app.monitors = enumerate_monitors();
             if !app.monitors.is_empty() {
@@ -1353,6 +1453,177 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             app.hover_action = None;
         }
     }
+}
+
+/// The record hotkey: start from Ready (or Settings), stop while recording.
+fn toggle_recording(app: &mut AppState) {
+    match &app.mode {
+        AppMode::Settings => {
+            app.mode = AppMode::Ready;
+            start_recording(app);
+        }
+        AppMode::Ready => start_recording(app),
+        AppMode::Recording(_) => stop_recording(app),
+        AppMode::Stopping | AppMode::Review { .. } => {}
+    }
+}
+
+/// Stop waiting for a new hotkey and put the old one back.
+fn cancel_rebind(app: &mut AppState) {
+    app.rebinding = false;
+    if !hotkeys::register(app.hwnd, HK_TOGGLE_RECORD, app.settings.record_hotkey) {
+        app.status_banner = Some((
+            format!("{} is taken by another app.", hotkeys::label(app.settings.record_hotkey)),
+            true,
+        ));
+    }
+}
+
+/// Keys without Ctrl/Alt/Shift/Win that are safe to take over system-wide.
+fn ok_without_modifier(vk: u32) -> bool {
+    matches!(vk, 0x70..=0x87 | 0x2C | 0x13 | 0x91 | 0x2D)
+}
+
+/// Keyboard input to the window. Returns whether it was used.
+fn key_down(app: &mut AppState, vk: u32) -> bool {
+    if !app.rebinding {
+        if vk == VK_ESCAPE.0 as u32 {
+            let action = if matches!(app.mode, AppMode::Settings) {
+                ActionId::CloseSettings
+            } else {
+                ActionId::CancelExport
+            };
+            handle_action(app, action);
+            return true;
+        }
+        return false;
+    }
+    if vk == VK_ESCAPE.0 as u32 {
+        cancel_rebind(app);
+        return true;
+    }
+    if hotkeys::is_modifier_key(vk) {
+        return true; // wait for the real key
+    }
+    if vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32 {
+        app.rebinding = false;
+        app.settings.record_hotkey = Hotkey::NONE;
+        app.settings.save();
+        hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
+        app.status_banner = Some(("No hotkey now. Use the Start button or the tray menu.".into(), false));
+        return true;
+    }
+    let hk = hotkeys::from_key_press(vk);
+    let name = hotkeys::label(hk);
+    let problem = if hk.modifiers == 0 && !ok_without_modifier(vk) {
+        Some(format!(
+            "{name} on its own would stop working in every other app. Add Ctrl, Alt or Shift."
+        ))
+    } else if hk.modifiers == MOD_ALT.0 && vk == VK_F4.0 as u32 {
+        Some("Alt+F4 closes windows. Pick another combo.".into())
+    } else if !hotkeys::register(app.hwnd, HK_TOGGLE_RECORD, hk) {
+        Some(format!("{name} is taken by another app or by Windows. Try another."))
+    } else {
+        None
+    };
+    match problem {
+        Some(msg) => {
+            // Keep waiting so the user can just press another combo.
+            hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
+            app.status_banner = Some((msg, true));
+        }
+        None => {
+            app.rebinding = false;
+            app.settings.record_hotkey = hk;
+            app.settings.save();
+            app.status_banner = Some((format!("Hotkey set to {name}."), false));
+        }
+    }
+    true
+}
+
+fn device_label(list: &[AudioDeviceInfo], id: &Option<String>) -> String {
+    match id {
+        None => "Windows default".into(),
+        Some(id) => list
+            .iter()
+            .find(|d| &d.id == id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "Not connected (default is used)".into()),
+    }
+}
+
+/// Pop up the device list under `anchor` (a button, in DIPs) and save the choice.
+/// Must be called while the app state is NOT borrowed (the menu pumps messages).
+fn run_device_menu(hwnd: HWND, source: AudioSource, anchor: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) {
+    const ID_DEFAULT: usize = 1;
+    const ID_FIRST: usize = 100;
+    // Read fresh so a headset plugged in just now shows up.
+    let devices = enumerate_audio_devices(source);
+    let Some(current) = with_app(|app| match source {
+        AudioSource::SystemLoopback => app.settings.sys_audio_device_id.clone(),
+        AudioSource::Microphone => app.settings.mic_device_id.clone(),
+    }) else {
+        return;
+    };
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let flags = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags(current.is_none()), ID_DEFAULT, w!("Windows default"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if devices.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("No devices found"));
+        }
+        // Menus treat '&' as an underline marker.
+        let names: Vec<Vec<u16>> = devices
+            .iter()
+            .map(|d| crate::util::wide(&d.name.replace('&', "&&")))
+            .collect();
+        for (i, (d, name)) in devices.iter().zip(&names).enumerate() {
+            let on = current.as_deref() == Some(d.id.as_str());
+            let _ = AppendMenuW(menu, flags(on), ID_FIRST + i, PCWSTR(name.as_ptr()));
+        }
+        if current.is_some() && !devices.iter().any(|d| Some(&d.id) == current.as_ref()) {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("(Your chosen device isn't connected)"));
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        let mut pt = windows::Win32::Foundation::POINT {
+            x: (anchor.left * dpi) as i32,
+            y: (anchor.bottom * dpi) as i32,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+    let chosen = match cmd {
+        ID_DEFAULT => Some(None),
+        n if n >= ID_FIRST => devices.get(n - ID_FIRST).map(|d| Some(d.id.clone())),
+        _ => None,
+    };
+    with_app(|app| {
+        if let Some(id) = chosen {
+            match source {
+                AudioSource::SystemLoopback => app.settings.sys_audio_device_id = id,
+                AudioSource::Microphone => app.settings.mic_device_id = id,
+            }
+            app.settings.save();
+        }
+        match source {
+            AudioSource::SystemLoopback => app.sys_devices = devices,
+            AudioSource::Microphone => app.mic_devices = devices,
+        }
+    });
 }
 
 fn start_recording(app: &mut AppState) {

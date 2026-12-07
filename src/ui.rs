@@ -47,6 +47,13 @@ pub enum ActionId {
     PlayLastExport,
     RevealLastExport,
     NewRecording,
+    OpenSettings,
+    CloseSettings,
+    RebindRecordHotkey,
+    PickSysDevice,
+    PickMicDevice,
+    ToggleCloseToTray,
+    ToggleStartHidden,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +71,12 @@ pub enum DragHandle {
 
 pub enum AppView<'a> {
     Ready,
+    Settings {
+        /// Waiting for the user to press a new hotkey.
+        rebinding: bool,
+        sys_device: &'a str,
+        mic_device: &'a str,
+    },
     Recording {
         elapsed: f64,
         audio_level: f32,
@@ -268,6 +281,15 @@ impl Renderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
 
+            let hotkey = crate::hotkeys::label(snap.settings.record_hotkey);
+            let with_hotkey = |text: &str| {
+                if snap.settings.record_hotkey.is_none() {
+                    text.to_string()
+                } else {
+                    format!("{text}   ({hotkey})")
+                }
+            };
+
             // Encoder badge
             let badge_text = if !snap.ffmpeg_found {
                 "FFmpeg Missing"
@@ -276,12 +298,31 @@ impl Renderer {
             };
             let badge_bg = if !snap.ffmpeg_found { RED_DIM } else { GREEN_DIM };
             let badge_fg = if !snap.ffmpeg_found { RED } else { GREEN };
-            let badge_r = rect(w - pad - 156.0, 19.0, w - pad - 68.0, 41.0);
+            let badge_r = rect(w - pad - 224.0, 19.0, w - pad - 136.0, 41.0);
             self.fill_round_rect(&rt, badge_r, 6.0, badge_bg);
             self.draw_text(&rt, badge_text, &self.fmt_small, badge_r, badge_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
 
+            // Settings button (only where changing settings makes sense)
+            if matches!(snap.view, AppView::Ready) {
+                let set_r = rect(w - pad - 128.0, 19.0, w - pad - 64.0, 41.0);
+                self.draw_button(
+                    &rt,
+                    set_r,
+                    "Settings",
+                    BTN_BG,
+                    BTN_HOVER,
+                    TEXT,
+                    snap.hover_action == Some(ActionId::OpenSettings),
+                    false,
+                );
+                layout.hits.push(HitBox {
+                    rect: set_r,
+                    action: ActionId::OpenSettings,
+                });
+            }
+
             // Folder button
-            let folder_r = rect(w - pad - 60.0, 19.0, w - pad, 41.0);
+            let folder_r = rect(w - pad - 56.0, 19.0, w - pad, 41.0);
             self.draw_button(
                 &rt,
                 folder_r,
@@ -503,7 +544,7 @@ impl Renderer {
                     self.draw_button(
                         &rt,
                         rec_r,
-                        "●   Start Recording   (F9)",
+                        &with_hotkey("●   Start Recording"),
                         RED,
                         RED_HOVER,
                         TEXT,
@@ -513,6 +554,169 @@ impl Renderer {
                     layout.hits.push(HitBox {
                         rect: rec_r,
                         action: ActionId::StartRecording,
+                    });
+                }
+
+                AppView::Settings {
+                    rebinding,
+                    sys_device,
+                    mic_device,
+                } => {
+                    let row_label_w = 150.0;
+
+                    // --- Hotkey Card ---
+                    let card1 = rect(pad, y, w - pad, y + 104.0);
+                    self.draw_card(&rt, card1);
+                    self.draw_text(
+                        &rt,
+                        "HOTKEY",
+                        &self.fmt_section,
+                        rect(pad + 14.0, y + 10.0, w - pad, y + 28.0),
+                        MUTED,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    self.draw_text(
+                        &rt,
+                        "Start / stop recording",
+                        &self.fmt_body,
+                        rect(pad + 18.0, y + 34.0, pad + 14.0 + row_label_w + 30.0, y + 70.0),
+                        TEXT,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    let hk_r = rect(w - pad - 14.0 - 170.0, y + 34.0, w - pad - 14.0, y + 70.0);
+                    if *rebinding {
+                        self.draw_button(&rt, hk_r, "Press a key...", DISCORD, DISCORD, TEXT, false, true);
+                    } else {
+                        self.draw_button(
+                            &rt,
+                            hk_r,
+                            &hotkey,
+                            BTN_BG,
+                            BTN_HOVER,
+                            TEXT,
+                            snap.hover_action == Some(ActionId::RebindRecordHotkey),
+                            true,
+                        );
+                    }
+                    layout.hits.push(HitBox {
+                        rect: hk_r,
+                        action: ActionId::RebindRecordHotkey,
+                    });
+                    let hint = if *rebinding {
+                        "Press a key combo  ·  Esc cancel  ·  Backspace removes the hotkey"
+                    } else {
+                        "Click the key to change it. It works even when this window is hidden."
+                    };
+                    self.draw_text(
+                        &rt,
+                        hint,
+                        &self.fmt_small,
+                        rect(pad + 18.0, y + 74.0, w - pad - 14.0, y + 96.0),
+                        if *rebinding { TEXT } else { MUTED },
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+
+                    y += 116.0;
+
+                    // --- Audio Devices Card ---
+                    let card2 = rect(pad, y, w - pad, y + 126.0);
+                    self.draw_card(&rt, card2);
+                    self.draw_text(
+                        &rt,
+                        "RECORD SOUND FROM",
+                        &self.fmt_section,
+                        rect(pad + 14.0, y + 10.0, w - pad, y + 28.0),
+                        MUTED,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    for (i, (label, device, action)) in [
+                        ("System audio", *sys_device, ActionId::PickSysDevice),
+                        ("Microphone", *mic_device, ActionId::PickMicDevice),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let top = y + 34.0 + i as f32 * 44.0;
+                        self.draw_text(
+                            &rt,
+                            label,
+                            &self.fmt_body,
+                            rect(pad + 18.0, top, pad + 14.0 + 110.0, top + 36.0),
+                            TEXT,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                        let short: String = if device.chars().count() > 30 {
+                            device.chars().take(29).chain(std::iter::once('…')).collect()
+                        } else {
+                            device.to_string()
+                        };
+                        let b = rect(pad + 14.0 + 112.0, top, w - pad - 14.0, top + 36.0);
+                        self.draw_button(
+                            &rt,
+                            b,
+                            &format!("{short}  ▾"),
+                            BTN_BG,
+                            BTN_HOVER,
+                            TEXT,
+                            snap.hover_action == Some(action),
+                            false,
+                        );
+                        layout.hits.push(HitBox { rect: b, action });
+                    }
+
+                    y += 138.0;
+
+                    // --- Window & Tray Card ---
+                    let card3 = rect(pad, y, w - pad, y + 96.0);
+                    self.draw_card(&rt, card3);
+                    self.draw_text(
+                        &rt,
+                        "WINDOW & TRAY",
+                        &self.fmt_section,
+                        rect(pad + 14.0, y + 10.0, w - pad, y + 28.0),
+                        MUTED,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    let t1 = rect(pad + 14.0, y + 32.0, w - pad - 14.0, y + 58.0);
+                    self.draw_toggle_row(
+                        &rt,
+                        t1,
+                        "Hide to tray when closing",
+                        snap.settings.minimize_to_tray,
+                        snap.hover_action == Some(ActionId::ToggleCloseToTray),
+                    );
+                    layout.hits.push(HitBox {
+                        rect: t1,
+                        action: ActionId::ToggleCloseToTray,
+                    });
+                    let t2 = rect(pad + 14.0, y + 62.0, w - pad - 14.0, y + 88.0);
+                    self.draw_toggle_row(
+                        &rt,
+                        t2,
+                        "Start hidden in tray",
+                        snap.settings.start_minimized,
+                        snap.hover_action == Some(ActionId::ToggleStartHidden),
+                    );
+                    layout.hits.push(HitBox {
+                        rect: t2,
+                        action: ActionId::ToggleStartHidden,
+                    });
+
+                    // --- Done ---
+                    let done_r = rect(pad, h - 72.0, w - pad, h - 22.0);
+                    self.draw_button(
+                        &rt,
+                        done_r,
+                        "Done   (Esc)",
+                        BTN_BG,
+                        BTN_HOVER,
+                        TEXT,
+                        snap.hover_action == Some(ActionId::CloseSettings),
+                        true,
+                    );
+                    layout.hits.push(HitBox {
+                        rect: done_r,
+                        action: ActionId::CloseSettings,
                     });
                 }
 
@@ -605,7 +809,7 @@ impl Renderer {
                     self.draw_button(
                         &rt,
                         stop_r,
-                        "■   Stop Recording   (F9)",
+                        &with_hotkey("■   Stop Recording"),
                         RED,
                         RED_HOVER,
                         TEXT,

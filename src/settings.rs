@@ -46,6 +46,28 @@ impl CaptureResolution {
     }
 }
 
+/// A global hotkey: Win32 virtual-key code plus modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotkey {
+    /// Bitmask of MOD_ALT (0x1), MOD_CONTROL (0x2), MOD_SHIFT (0x4), MOD_WIN (0x8).
+    pub modifiers: u32,
+    /// Win32 virtual-key code (F9 = 0x78). 0 = no hotkey.
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub const F9: Hotkey = Hotkey { modifiers: 0, vk: 0x78 };
+    pub const NONE: Hotkey = Hotkey { modifiers: 0, vk: 0 };
+
+    pub fn is_none(self) -> bool {
+        self.vk == 0
+    }
+}
+
+fn default_record_hotkey() -> Hotkey {
+    Hotkey::F9
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub monitor_index: usize,
@@ -73,6 +95,14 @@ pub struct Settings {
     /// The one-time "still running in the tray" notification was shown.
     #[serde(default)]
     pub tray_hint_shown: bool,
+    /// Starts and stops recording from anywhere.
+    #[serde(default = "default_record_hotkey")]
+    pub record_hotkey: Hotkey,
+    /// WASAPI endpoint IDs; `None` = the Windows default device.
+    #[serde(default)]
+    pub sys_audio_device_id: Option<String>,
+    #[serde(default)]
+    pub mic_device_id: Option<String>,
 }
 
 impl Default for Settings {
@@ -93,6 +123,9 @@ impl Default for Settings {
             minimize_to_tray: false,
             start_minimized: false,
             tray_hint_shown: false,
+            record_hotkey: Hotkey::F9,
+            sys_audio_device_id: None,
+            mic_device_id: None,
         }
     }
 }
@@ -180,6 +213,13 @@ mod tests {
     fn old_settings_file_gets_tray_defaults() {
         let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
         assert!(!s.minimize_to_tray && !s.start_minimized && !s.tray_hint_shown);
+    }
+
+    #[test]
+    fn old_settings_file_keeps_f9_and_default_devices() {
+        let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
+        assert_eq!(s.record_hotkey, Hotkey::F9);
+        assert!(s.sys_audio_device_id.is_none() && s.mic_device_id.is_none());
     }
 
     #[test]

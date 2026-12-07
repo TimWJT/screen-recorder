@@ -11,14 +11,18 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::core::PCWSTR;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 
 const WAVE_FORMAT_PCM: u16 = 1;
@@ -32,6 +36,58 @@ const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
 pub enum AudioSource {
     SystemLoopback,
     Microphone,
+}
+
+/// An audio endpoint the user can pick.
+#[derive(Debug, Clone)]
+pub struct AudioDeviceInfo {
+    /// WASAPI endpoint ID (stable across reboots).
+    pub id: String,
+    /// e.g. "Headphones (Realtek Audio)".
+    pub name: String,
+}
+
+/// Active output devices (for `SystemLoopback`) or microphones. Needs COM on this thread.
+pub fn enumerate_audio_devices(source: AudioSource) -> Vec<AudioDeviceInfo> {
+    let flow = match source {
+        AudioSource::SystemLoopback => eRender,
+        AudioSource::Microphone => eCapture,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return out;
+        };
+        let Ok(list) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(device) = list.Item(i) else { continue };
+            let Some(id) = device_id(&device) else { continue };
+            let name = friendly_name(&device).unwrap_or_else(|| "Unnamed device".into());
+            out.push(AudioDeviceInfo { id, name });
+        }
+    }
+    out
+}
+
+unsafe fn device_id(device: &IMMDevice) -> Option<String> {
+    let p = device.GetId().ok()?;
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as *const _));
+    s
+}
+
+unsafe fn friendly_name(device: &IMMDevice) -> Option<String> {
+    let store = device.OpenPropertyStore(STGM_READ).ok()?;
+    let mut value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+    let text = PropVariantToStringAlloc(&value).ok();
+    let _ = PropVariantClear(&mut value);
+    let p = text?;
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as *const _));
+    s.filter(|n| !n.is_empty())
 }
 
 pub struct AudioCapture {
@@ -64,7 +120,14 @@ const WAV_MAX_DATA_BYTES: u64 = (u32::MAX as u64 - 64) / 4 * 4;
 impl AudioCapture {
     /// `reference` is the instant the video recording was started; the returned offset in
     /// [`AudioCapture::stop`] is measured from it so export can line audio up with video.
-    pub fn start(source: AudioSource, out_path: PathBuf, reference: Instant) -> Result<Self, String> {
+    /// `device_id`: a WASAPI endpoint ID, or `None` for the Windows default. If that device is
+    /// gone, the default is used and the stop result says so.
+    pub fn start(
+        source: AudioSource,
+        device_id: Option<String>,
+        out_path: PathBuf,
+        reference: Instant,
+    ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU32::new(0));
         let stop_c = stop.clone();
@@ -73,7 +136,7 @@ impl AudioCapture {
 
         let handle = thread::Builder::new()
             .name(format!("wasapi-{source:?}"))
-            .spawn(move || run_capture(source, &path_c, stop_c, level_c, reference))
+            .spawn(move || run_capture(source, device_id, &path_c, stop_c, level_c, reference))
             .map_err(|e| format!("Failed to spawn audio thread: {e}"))?;
 
         Ok(Self {
@@ -115,6 +178,7 @@ impl AudioCapture {
 
 fn run_capture(
     source: AudioSource,
+    device_id: Option<String>,
     out_path: &Path,
     stop: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
@@ -123,7 +187,7 @@ fn run_capture(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let res = run_capture_inner(source, out_path, &stop, &level, reference);
+    let res = run_capture_inner(source, device_id.as_deref(), out_path, &stop, &level, reference);
     unsafe {
         CoUninitialize();
     }
@@ -133,6 +197,7 @@ fn run_capture(
 
 fn run_capture_inner(
     source: AudioSource,
+    device_id: Option<&str>,
     out_path: &Path,
     stop: &Arc<AtomicBool>,
     level: &Arc<AtomicU32>,
@@ -148,12 +213,31 @@ fn run_capture_inner(
             AudioSource::Microphone => (eCapture, 0),
         };
 
-        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(|_| {
-            match source {
+        let mut problem: Option<String> = None;
+        let chosen = device_id.and_then(|id| {
+            let wide = crate::util::wide(id);
+            let dev = enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()?;
+            // Unplugged devices still resolve by ID but can't be opened: check it's active.
+            let state = dev.GetState().ok()?;
+            (state == DEVICE_STATE_ACTIVE).then_some(dev)
+        });
+        if device_id.is_some() && chosen.is_none() {
+            problem = Some(match source {
+                AudioSource::SystemLoopback => {
+                    "chosen output not found, recorded the Windows default".into()
+                }
+                AudioSource::Microphone => {
+                    "chosen mic not found, recorded the Windows default".into()
+                }
+            });
+        }
+        let device = match chosen {
+            Some(d) => d,
+            None => enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(|_| match source {
                 AudioSource::SystemLoopback => "no audio output device is set up".to_string(),
                 AudioSource::Microphone => "no microphone found".to_string(),
-            }
-        })?;
+            })?,
+        };
 
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -195,7 +279,6 @@ fn run_capture_inner(
             .map_err(|e| format!("Write WAV header: {e}"))?;
 
         client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
-        let mut problem: Option<String> = None;
         // After the device goes away (unplugged, default device switched) WASAPI only returns
         // AUDCLNT_E_DEVICE_INVALIDATED. Keep padding silence so the WAV stays in step with the
         // video, and say so afterwards instead of silently recording nothing.

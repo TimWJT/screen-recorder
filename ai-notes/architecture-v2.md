@@ -2,7 +2,7 @@
 
 > **Audience:** Implementation blueprint for Claude (or any engineer) to review and implement in 5 independent phases.
 > **Baseline:** `master` @ `1f34e88` (plus QSV Direct zero-copy in `recorder.rs`).
-> **Status (2026-12-08):** Phase 1 built (icon + tray, see §2.4). Phases 2–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
+> **Status (2026-12-08):** Phases 1 and 2 built (see §2.4, §3.4). Phases 3–5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
 > **Next:** build Phase 1 → 4 in order. Run the §6.7 clap test (check 3) as soon as the Phase 5 `AudioRing` exists, before building the rest of Replay.
 >
 > **Constraints:** Pure native Rust + Win32 + Direct2D + DirectWrite (`windows = "0.62"`), **no new external crates** (offline-cached `windows 0.62`, `serde`, `serde_json`, `chrono` only), release binary kept tiny (< ~700 KB), 0 clippy warnings (`cargo clippy --release -- -D warnings`).
@@ -163,6 +163,13 @@ The current window is `470 × 600` logical DIPs. Fitting all 5 upgrades onto a s
 ### 3.3 Verification (Phase 2)
 - Rebind `F9` → `Ctrl+Shift+R`, verify `settings.json` persists it and global hotkey triggers recording while unfocused.
 - Select a specific mic / output device, verify `AudioCapture` records from that device; unplugging/bogus ID in `settings.json` cleanly falls back to default.
+
+### 3.4 As built (2026-12-08)
+- `src/hotkeys.rs`: register/unregister, `label()` ("Ctrl+Shift+R"), `from_key_press()`. Settings screen (`AppMode::Settings`, header **Settings** button on Ready only, **Done (Esc)** at the bottom) has: Hotkey, Record sound from (System audio / Microphone popup menus), Window & tray toggles.
+- Rebinding: the global hotkey is unregistered while waiting; Esc cancels, Backspace/Delete removes the hotkey; clicking elsewhere or switching windows cancels. **Added rule:** a key without Ctrl/Alt/Shift/Win is only allowed for F1–F24, PrtSc, Pause, Scroll Lock and Insert (a bare letter would be stolen from every app); Alt+F4 is refused. A refused or taken combo shows a red banner and keeps waiting.
+- **Deviation:** `replay_hotkey` (F10) is not added yet — it has nothing to do until Phase 5. Add it, and its row on the Settings screen, with Replay.
+- Audio: `enumerate_audio_devices()`; `AudioCapture::start` takes `device_id`. A saved device that is missing or not active falls back to the Windows default, and the clip's banner says so.
+- Checked live: Settings screen, rebinding (bare R refused, F8 accepted, F9 released, saved to settings.json, Start button shows "(F8)"), device menu listing real devices, bogus saved IDs falling back with audio still recorded. Not checked: modifier combos via a real keyboard (posted keys don't set modifier state), picking a non-default device and hearing it in the clip.
 
 ---
 

@@ -386,12 +386,12 @@ impl ActiveRecording {
         }
 
         let sys_audio = if settings.capture_system_audio {
-            AudioCapture::start(AudioSource::SystemLoopback, sys_path, started_at).ok()
+            AudioCapture::start(AudioSource::SystemLoopback, settings.sys_audio_device_id.clone(), sys_path, started_at).ok()
         } else {
             None
         };
         let mic_audio = if settings.capture_mic {
-            AudioCapture::start(AudioSource::Microphone, mic_path, started_at).ok()
+            AudioCapture::start(AudioSource::Microphone, settings.mic_device_id.clone(), mic_path, started_at).ok()
         } else {
             None
         };
