@@ -174,7 +174,8 @@ struct AppState {
     probing: bool,
     /// Plans still to try if the current recording fails right after starting.
     record_fallbacks: Vec<CapturePlan>,
-    timer_on: bool,
+    /// Interval of the running UI timer in ms (0 = off).
+    timer_ms: u32,
     tracking_mouse: bool,
     mode: AppMode,
     next_export_id: u64,
@@ -426,7 +427,7 @@ fn main() {
                 qsv_ok: initial_qsv.unwrap_or(false),
                 probing: false,
                 record_fallbacks: Vec::new(),
-                timer_on: false,
+                timer_ms: 0,
                 tracking_mouse: false,
                 mode: AppMode::Ready,
                 next_export_id: 1,
@@ -690,19 +691,27 @@ fn start_probe(app: &mut AppState) {
 /// Run the 30 Hz timer only while something on screen changes by itself (recording timer,
 /// audio meter, export progress). Idle, the app sleeps until a message arrives.
 fn sync_timer(app: &mut AppState) {
-    let want = matches!(
+    let busy = matches!(
         app.mode,
         AppMode::Recording(_) | AppMode::Review { exporting: Some(_), .. }
     );
-    if want != app.timer_on {
+    // While Replay is on, a slow tick notices its FFmpeg quitting (crash, GPU reset).
+    let want = if busy {
+        33
+    } else if app.replay.is_some() {
+        500
+    } else {
+        0
+    };
+    if want != app.timer_ms {
         unsafe {
-            if want {
-                SetTimer(Some(app.hwnd), TIMER_UI, 33, None);
+            if want > 0 {
+                SetTimer(Some(app.hwnd), TIMER_UI, want, None);
             } else {
                 let _ = KillTimer(Some(app.hwnd), TIMER_UI);
             }
         }
-        app.timer_on = want;
+        app.timer_ms = want;
     }
     let kind = if matches!(app.mode, AppMode::Recording(_)) {
         IconKind::Recording
@@ -2325,6 +2334,7 @@ fn settle(app: &mut AppState) -> bool {
         arm_replay(app);
         changed = true;
     }
+    sync_timer(app);
     changed
 }
 
