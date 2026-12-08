@@ -24,7 +24,7 @@ $q.Y = [byte[]]$k[64..95]
 $p.Q = $q
 $ec = [System.Security.Cryptography.ECDsa]::Create($p)
 
-$built = (Get-Content (Join-Path $PSScriptRoot '../assets/update-key.pub') -Raw).Trim()
+$built = "$(Get-Content (Join-Path $PSScriptRoot '../assets/update-key.pub') -Raw)".Trim()
 $mine = -join ($k[32..95] | ForEach-Object { $_.ToString('x2') })
 if ($built -ne $mine) { throw 'UPDATE_SIGNING_KEY does not match assets/update-key.pub.' }
 

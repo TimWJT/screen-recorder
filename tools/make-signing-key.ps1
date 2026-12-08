@@ -16,7 +16,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $pub = Join-Path $PSScriptRoot '..\assets\update-key.pub'
-$hasPub = (Test-Path $pub) -and ((Get-Content $pub -Raw).Trim().Length -gt 0)
+$hasPub = (Test-Path $pub) -and ("$(Get-Content $pub -Raw)".Trim().Length -gt 0)
 if (($hasPub -or (Test-Path $Out)) -and -not $Force) {
     throw "A signing key already exists ($pub or $Out). Replacing it stops installed copies from updating; use -Force if you really mean to."
 }
