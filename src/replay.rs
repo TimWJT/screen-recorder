@@ -59,6 +59,8 @@ struct Segments {
     list: VecDeque<Segment>,
     /// Segments closed so far (also counts ones already dropped from `list`).
     closed: u64,
+    /// True once the buffer is stopping, so a waiting save wakes immediately.
+    stopped: bool,
 }
 
 /// What a save needs; shared with the save thread.
@@ -270,6 +272,10 @@ impl ReplayBuffer {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.watcher_stop.store(true, Ordering::Relaxed);
+        if let Ok(mut s) = self.shared.segs.lock() {
+            s.stopped = true;
+            self.shared.cvar.notify_all();
+        }
         drop(self.sys_cap.take());
         drop(self.mic_cap.take());
         // A save that is copying segments right now may hold a file for a moment.
@@ -290,7 +296,7 @@ fn save(shared: &Shared, pressed_at: Instant, closed_at_press: u64, title: Optio
         let g = shared.segs.lock().map_err(|_| "Replay buffer unavailable.".to_string())?;
         let (g, _) = shared
             .cvar
-            .wait_timeout_while(g, Duration::from_secs(3), |s| s.closed <= closed_at_press)
+            .wait_timeout_while(g, Duration::from_secs(3), |s| s.closed <= closed_at_press && !s.stopped)
             .map_err(|_| "Replay buffer unavailable.".to_string())?;
         let n = g.list.len();
         g.list.iter().skip(n.saturating_sub(wanted)).cloned().collect()
@@ -334,7 +340,11 @@ fn save(shared: &Shared, pressed_at: Instant, closed_at_press: u64, title: Optio
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
+        .and_then(|mut child| {
+            crate::util::kill_with_app(&child);
+            child.wait()
+        })
         .map(|s| s.success())
         .unwrap_or(false);
     cleanup(&stage);

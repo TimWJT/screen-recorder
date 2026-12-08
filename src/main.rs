@@ -2220,11 +2220,12 @@ fn arm_replay(app: &mut AppState) {
     app.status_banner = Some((format!("Instant Replay couldn't start. {last_err}"), true));
 }
 
-/// Turn Instant Replay off (stops FFmpeg and deletes the buffer; takes up to ~2 s).
+/// Turn Instant Replay off (stops FFmpeg and deletes the buffer in the background).
 fn disarm_replay(app: &mut AppState) {
     hotkeys::unregister(app.hwnd, HK_SAVE_REPLAY);
     if let Some(r) = app.replay.take() {
-        r.stop();
+        let handle = thread::spawn(move || r.stop());
+        app.workers.push(Worker { handle, cancel: None });
     }
     app.replay_fallbacks.clear();
 }
