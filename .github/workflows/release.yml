@@ -1,0 +1,104 @@
+name: release
+
+# Cut a release with tools/release.ps1 (sets the version, tags, pushes). A pushed v* tag runs
+# the tests, builds the portable exe and attaches it to a DRAFT release, which is reviewed and
+# published from the Releases page (or `gh release edit vX.Y.Z --draft=false`).
+#
+# Windows only: the app is Win32 + Direct2D + WASAPI.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Building runs other people's code (crates' build scripts), so it gets a read-only token.
+# Only the small publish job, which builds nothing, can write releases.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Third-party actions are pinned to a commit, so a moved tag can't change what runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Test
+        run: cargo test --release --locked
+        timeout-minutes: 15
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF_NAME#v}" != "$v" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Portable exe and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $name = "ScreenRecorder_${{ steps.version.outputs.version }}_x64-portable.exe"
+          Copy-Item target\release\screen-recorder.exe "dist\$name"
+          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "dist\$name.sha256" -Value "$hash  $name" -NoNewline -Encoding ascii
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: screen-recorder-${{ steps.version.outputs.version }}
+          path: dist/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: screen-recorder-${{ needs.build.outputs.version }}
+          path: dist
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: 'Screen Recorder ${{ github.ref_name }}'
+          draft: true
+          files: dist/*
+          body: |
+            ## ⬇️ [Download Screen Recorder for Windows](https://github.com/TimWJT/screen-recorder/releases/download/${{ github.ref_name }}/ScreenRecorder_${{ needs.build.outputs.version }}_x64-portable.exe)
+
+            No install: save the file anywhere and open it. Windows 10 or 11, 64-bit.
+
+            ### You also need FFmpeg
+
+            Screen Recorder uses FFmpeg to record and export. Install it once: open **PowerShell** and run
+
+            ```
+            winget install Gyan.FFmpeg
+            ```
+
+            then start Screen Recorder. (Or put `ffmpeg.exe` next to the Screen Recorder file.)
+
+            ### First launch warning
+
+            The app is free and not code-signed, so Windows may warn once:
+            "Windows protected your PC": click **More info**, then **Run anyway**.
+
+            The `.sha256` file is a checksum for checking the download by hand; you don't need it.

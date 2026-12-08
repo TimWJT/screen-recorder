@@ -12,8 +12,15 @@ An ultra-lightweight, zero-bloat native Windows screen recorder built in Rust + 
 - **Global Hotkey:** Press **`F9`** anywhere to start/stop recording.
 - **Instant Replay:** Turn it on and press **`F10`** to save the last 15-90 seconds you just saw, straight into trim and Discord export.
 
+## Download
+Get the portable `.exe` from [Releases](https://github.com/TimWJT/screen-recorder/releases/latest) (Windows 10/11, 64-bit, no install).
+It needs FFmpeg: run `winget install Gyan.FFmpeg` once in PowerShell (or put `ffmpeg.exe` next to the app).
+
 ## Build & Run
 Requires Rust (`cargo`) and `ffmpeg.exe` on `PATH` (or next to `screen-recorder.exe`).
+
+## Release
+`powershell -File toolselease.ps1 1.0.1` sets the version, tests, tags and pushes. GitHub builds a draft release; publish it with `gh release edit v1.0.1 --draft=false`.
 
 ```powershell
 cargo build --release
