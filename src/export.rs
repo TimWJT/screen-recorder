@@ -473,3 +473,64 @@ mod tests {
         assert!(sanitize_slug("a very long application name that keeps going").len() <= 24);
     }
 }
+
+/// Real Discord exports of long clips (opt-in: needs FFmpeg and a few minutes). Point
+/// `SR_LONG_CLIP_DIR` at a folder with `video.mkv`, `sys.wav` and `mic.wav`, then run
+/// `cargo test --release long_discord_exports -- --ignored --nocapture`.
+#[cfg(test)]
+mod long_export_tests {
+    use super::*;
+    use crate::focus::FocusSummary;
+
+    #[test]
+    #[ignore]
+    fn long_discord_exports_fit_the_limit() {
+        let dir = PathBuf::from(std::env::var("SR_LONG_CLIP_DIR").expect("set SR_LONG_CLIP_DIR"));
+        let ffmpeg = crate::util::find_ffmpeg().expect("ffmpeg");
+        let video = dir.join("video.mkv");
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration:stream=width,height", "-of", "csv=p=0"])
+            .arg(&video)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout).to_string();
+        let mut nums = text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse::<f64>().ok());
+        let (w, h, duration) = (nums.next().unwrap(), nums.next().unwrap(), nums.next().unwrap());
+        let clip = RecordedClip {
+            video_path: video,
+            sys_audio_path: Some(dir.join("sys.wav")),
+            mic_audio_path: Some(dir.join("mic.wav")),
+            sys_audio_offset: 0.3,
+            mic_audio_offset: 0.3,
+            duration,
+            width: w as i32,
+            height: h as i32,
+            fps: 60,
+            focus: FocusSummary {
+                started_in_recorder: true,
+                left_recorder_at: None,
+                returned_to_recorder_at: None,
+                target_title: Some("Long Export Test".into()),
+                currently_in_target: false,
+            },
+            trim_start: 0.0,
+            trim_end: duration,
+            auto_trimmed: false,
+        };
+        let out = dir.join("out");
+        for preset in [ExportPreset::DiscordFree, ExportPreset::DiscordNitro] {
+            let signals = ExportSignals::default();
+            let t = std::time::Instant::now();
+            let r = run_export(&ffmpeg, VideoEncoder::Nvenc, &clip, &out, preset, &signals);
+            let r = r.unwrap_or_else(|e| panic!("{preset:?}: {e}"));
+            println!(
+                "{preset:?}: {} bytes, tries {}, {:.0} s, {}",
+                r.file_size,
+                signals.attempt.load(Ordering::Relaxed),
+                t.elapsed().as_secs_f64(),
+                r.output_path.display()
+            );
+            assert!(r.file_size <= preset.hard_limit_bytes().unwrap());
+        }
+    }
+}
