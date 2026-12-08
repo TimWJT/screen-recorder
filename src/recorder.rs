@@ -312,13 +312,22 @@ pub fn drain_stderr(child: &mut Child) -> Arc<Mutex<String>> {
 /// W - T after Start (encoder latency only makes it look later). The smallest W - T seen is
 /// the best estimate. This is immune to how long FFmpeg takes to react to 'q' at the end,
 /// which skewed a length-based estimate by ~0.4 s in testing.
-pub fn watch_progress(child: &mut Child, started_at: Instant) -> Arc<Mutex<Option<f64>>> {
+///
+/// `frames`, if given, gets (wall time, frames encoded so far) from each report, for
+/// [`FrameLog::recent_fps`].
+pub fn watch_progress(child: &mut Child, started_at: Instant, frames: Option<FrameLog>) -> Arc<Mutex<Option<f64>>> {
     let video_start = Arc::new(Mutex::new(None::<f64>));
     if let Some(out) = child.stdout.take() {
         let vs = video_start.clone();
         std::thread::spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if let (Some(log), Some(n)) = (&frames, line.strip_prefix("frame=")) {
+                    if let Ok(n) = n.trim().parse::<u64>() {
+                        log.push(Instant::now(), n);
+                    }
+                    continue;
+                }
                 let Some(v) = line.strip_prefix("out_time_us=") else {
                     continue;
                 };
@@ -337,6 +346,39 @@ pub fn watch_progress(child: &mut Child, started_at: Instant) -> Arc<Mutex<Optio
     }
     video_start
 }
+
+/// Frames FFmpeg has encoded over the last few seconds, from its progress reports.
+///
+/// `ddagrab` repeats the last frame when the screen doesn't change, so even a still screen
+/// gives the full rate (checked: ~48-50 fps at 3200x2000 on a still screen). A low rate
+/// means the capture or encoder can't keep up, e.g. QSV Direct while a mic is open (~25).
+#[derive(Clone, Default)]
+pub struct FrameLog(Arc<Mutex<std::collections::VecDeque<(Instant, u64)>>>);
+
+impl FrameLog {
+    const KEEP: Duration = Duration::from_secs(6);
+
+    fn push(&self, at: Instant, frames: u64) {
+        if let Ok(mut q) = self.0.lock() {
+            q.push_back((at, frames));
+            while q.front().is_some_and(|(t, _)| at.duration_since(*t) > Self::KEEP) {
+                q.pop_front();
+            }
+        }
+    }
+
+    /// Frames per second over the last `window` (needs reports covering most of it).
+    pub fn recent_fps(&self, window: Duration) -> Option<f64> {
+        let q = self.0.lock().ok()?;
+        let &(last_t, last_n) = q.back()?;
+        let &(first_t, first_n) = q.iter().find(|(t, _)| last_t.duration_since(*t) <= window)?;
+        let span = last_t.duration_since(first_t).as_secs_f64();
+        (span >= window.as_secs_f64() * 0.8).then(|| last_n.saturating_sub(first_n) as f64 / span)
+    }
+}
+
+/// Below this share of the fps setting, a recording counts as too slow to keep quiet about.
+const SLOW_SHARE: f64 = 0.6;
 
 #[derive(Debug, Clone)]
 pub struct RecordedClip {
@@ -392,6 +434,10 @@ pub struct ActiveRecording {
     auto_cut_enabled: bool,
     wanted_sys_audio: bool,
     wanted_mic: bool,
+    frames: FrameLog,
+    /// Lowest fps seen once it fell below [`SLOW_SHARE`] of the setting (shown once, then
+    /// repeated in the stop warnings).
+    slow_fps: Option<f64>,
 }
 
 /// Result of [`ActiveRecording::stop`]: the clip plus any non-fatal problems to show the user.
@@ -423,7 +469,8 @@ impl ActiveRecording {
         crate::util::kill_with_app(&child);
         let started_at = Instant::now();
         let stderr_tail = drain_stderr(&mut child);
-        let video_start = watch_progress(&mut child, started_at);
+        let frames = FrameLog::default();
+        let video_start = watch_progress(&mut child, started_at, Some(frames.clone()));
         let monitor = &spec.monitor;
 
         let sys_audio = if settings.capture_system_audio {
@@ -459,7 +506,24 @@ impl ActiveRecording {
             auto_cut_enabled: settings.auto_cut_alt_tab,
             wanted_sys_audio: settings.capture_system_audio,
             wanted_mic: settings.capture_mic,
+            frames,
+            slow_fps: None,
         })
+    }
+
+    /// `Some(fps)` the first time the recording runs well below its fps setting (after the
+    /// first few seconds, measured over 3 s). Later calls track the lowest rate quietly.
+    pub fn check_slow(&mut self) -> Option<f64> {
+        if self.started_at.elapsed() < Duration::from_secs(4) {
+            return None;
+        }
+        let fps = self.frames.recent_fps(Duration::from_secs(3))?;
+        if fps >= self.fps as f64 * SLOW_SHARE {
+            return None;
+        }
+        let first = self.slow_fps.is_none();
+        self.slow_fps = Some(self.slow_fps.map_or(fps, |f| f.min(fps)));
+        first.then_some(fps)
     }
 
     /// `Some(error)` if FFmpeg has already quit on its own (bad monitor, missing `ddagrab`,
@@ -560,6 +624,9 @@ impl ActiveRecording {
         let duration = video_duration.max(0.2);
 
         let mut warnings = Vec::new();
+        if let Some(f) = self.slow_fps {
+            warnings.push(slow_message(f, self.fps, "Parts of this clip ran"));
+        }
         if self.wanted_sys_audio {
             match (&sys_audio, sys_problem) {
                 (None, p) => warnings.push(format!(
@@ -670,8 +737,30 @@ pub fn first_meaningful_line(log: &str) -> Option<String> {
     Some(line.chars().take(140).collect())
 }
 
+/// What to tell the user about a slow recording.
+pub fn slow_message(fps: f64, setting: u32, lead: &str) -> String {
+    format!("{lead} at only ~{fps:.0} fps (set to {setting}). Close heavy apps or lower Resolution/FPS.")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_log_measures_recent_fps() {
+        let log = super::FrameLog::default();
+        let t0 = std::time::Instant::now();
+        // 25 fps for 5 s, reported every 0.2 s.
+        for i in 0..=25u64 {
+            log.push(t0 + std::time::Duration::from_millis(i * 200), i * 5);
+        }
+        let fps = log.recent_fps(std::time::Duration::from_secs(3)).unwrap();
+        assert!((fps - 25.0).abs() < 0.5, "{fps}");
+        // Not enough history yet: no answer.
+        let short = super::FrameLog::default();
+        short.push(t0, 0);
+        short.push(t0 + std::time::Duration::from_millis(400), 24);
+        assert!(short.recent_fps(std::time::Duration::from_secs(3)).is_none());
+    }
+
     use super::*;
 
     fn screen(vendor_id: u32, width: i32, height: i32) -> MonitorInfo {

@@ -398,7 +398,7 @@ fn main() {
 
 
         let init_banner = if ffmpeg.is_none() {
-            Some(("FFmpeg not found on PATH — install FFmpeg to record.".into(), true))
+            Some(("FFmpeg is missing. Install it (PowerShell: winget install Gyan.FFmpeg), then restart.".into(), true))
         } else if !hotkey_ok {
             Some((
                 format!("{hotkey_name} is taken by another app. Pick another key in Settings."),
@@ -988,6 +988,15 @@ fn pump(app: &mut AppState) -> bool {
                 start_probe(app);
             }
         }
+    }
+
+    let slow = match &mut app.mode {
+        AppMode::Recording(rec) => rec.check_slow().map(|f| (f, app.settings.fps)),
+        _ => None,
+    };
+    if let Some((f, setting)) = slow {
+        app.status_banner = Some((recorder::slow_message(f, setting, "Recording"), true));
+        need_repaint = true;
     }
 
     if matches!(app.mode, AppMode::Recording(_)) {

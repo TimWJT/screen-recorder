@@ -132,7 +132,7 @@ impl ReplayBuffer {
         crate::util::kill_with_app(&child);
         let spawn_at = Instant::now();
         let stderr_tail = drain_stderr(&mut child);
-        let video_start = watch_progress(&mut child, spawn_at);
+        let video_start = watch_progress(&mut child, spawn_at, None);
 
         let keep = seconds + AUDIO_SPARE_SECS;
         let mut audio_problems = Vec::new();
