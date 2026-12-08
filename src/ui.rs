@@ -410,21 +410,15 @@ impl Renderer {
 
             let mut y = 58.0;
 
-            // Optional status/error banner
+            // Optional status/error banner. In Settings it goes in the empty space above Done
+            // instead, so the rows don't jump down under the mouse after a hotkey change.
+            let in_settings = matches!(snap.view, AppView::Settings { .. });
             if let Some((msg, is_err)) = snap.status_banner {
-                // Two lines tall and word-wrapped so long FFmpeg errors stay readable.
-                let br = rect(pad, y, w - pad, y + 40.0);
-                self.fill_round_rect(&rt, br, 8.0, if is_err { RED_DIM } else { GREEN_DIM });
-                self.draw_text_with_wrap(
-                    &rt,
-                    msg,
-                    &self.fmt_small,
-                    rect(br.left + 10.0, br.top + 2.0, br.right - 10.0, br.bottom - 2.0),
-                    if is_err { RED } else { GREEN },
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    true,
-                );
-                y += 48.0;
+                let top = if in_settings { h - 72.0 - 48.0 } else { y };
+                self.draw_banner(&rt, rect(pad, top, w - pad, top + 40.0), msg, is_err);
+                if !in_settings {
+                    y += 48.0;
+                }
             }
 
             match &snap.view {
@@ -1396,6 +1390,20 @@ impl Renderer {
         let b = rt.CreateSolidColorBrush(&color, None).ok()?;
         *slot = Some(b.clone());
         Some(b)
+    }
+
+    /// Status/error banner: two lines tall and word-wrapped so long FFmpeg errors stay readable.
+    unsafe fn draw_banner(&self, rt: &ID2D1HwndRenderTarget, br: D2D_RECT_F, msg: &str, is_err: bool) {
+        self.fill_round_rect(rt, br, 8.0, if is_err { RED_DIM } else { GREEN_DIM });
+        self.draw_text_with_wrap(
+            rt,
+            msg,
+            &self.fmt_small,
+            rect(br.left + 10.0, br.top + 2.0, br.right - 10.0, br.bottom - 2.0),
+            if is_err { RED } else { GREEN },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            true,
+        );
     }
 
     unsafe fn fill_round_rect(&self, rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
