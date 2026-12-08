@@ -11,6 +11,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::settings::Hotkey;
 
 pub const HK_TOGGLE_RECORD: i32 = 1;
+pub const HK_SAVE_REPLAY: i32 = 2;
+
+/// Which hotkey the user is changing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Record,
+    Replay,
+}
 
 /// (Re-)register `id` as `hk`. An empty hotkey just unregisters. Returns whether Windows
 /// accepted it (it fails when another app owns the combo).

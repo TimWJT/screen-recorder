@@ -18,6 +18,7 @@ mod monitors;
 mod overlay;
 mod preview;
 mod recorder;
+mod replay;
 mod settings;
 mod tray;
 mod ui;
@@ -66,7 +67,8 @@ use crate::capture_target::{resolve_region, resolve_window, window_bounds, Captu
 use crate::clipboard::copy_file_to_clipboard;
 use crate::overlay::{PickKind, PickResult};
 use crate::preview::{fit_size, PreviewEngine, PreviewFrame, PreviewKind, PreviewRequest};
-use crate::hotkeys::HK_TOGGLE_RECORD;
+use crate::hotkeys::{HotkeyTarget, HK_SAVE_REPLAY, HK_TOGGLE_RECORD};
+use crate::replay::ReplayBuffer;
 use crate::export::{run_export, ExportPreset, ExportResult, ExportSignals};
 use crate::monitors::{enumerate_monitors, MonitorInfo};
 use crate::recorder::{
@@ -98,6 +100,8 @@ const IDM_OPEN_FOLDER: u32 = 3;
 const IDM_CLOSE_TO_TRAY: u32 = 4;
 const IDM_START_HIDDEN: u32 = 5;
 const IDM_QUIT: u32 = 6;
+const IDM_REPLAY: u32 = 7;
+const IDM_SAVE_REPLAY: u32 = 8;
 // Tray events (NOTIFYICON_VERSION_4, in LOWORD(lParam)).
 const NIN_SELECT: u32 = 0x400;
 const NIN_KEYSELECT: u32 = 0x401;
@@ -113,6 +117,7 @@ enum WorkerMsg {
     EncoderDetected(EncoderProbe),
     RecordingStopped(Result<StopOutcome, String>),
     PreviewReady(PreviewFrame),
+    ReplaySaved(Result<StopOutcome, String>),
     ExportFinished {
         id: u64,
         result: Result<ExportResult, String>,
@@ -183,7 +188,7 @@ struct AppState {
     /// before the click arrives, so this tells "was in front" apart from "was behind".
     deactivated_at: Option<std::time::Instant>,
     /// The Settings screen is waiting for a new hotkey (the global hotkey is unregistered).
-    rebinding: bool,
+    rebinding: Option<HotkeyTarget>,
     /// Device lists for the Settings screen, read when it opens and after each pick.
     sys_devices: Vec<AudioDeviceInfo>,
     mic_devices: Vec<AudioDeviceInfo>,
@@ -199,6 +204,18 @@ struct AppState {
     preview: Option<PreviewEngine>,
     /// Trim handle under the mouse on the Review screen (shows its frame).
     handle_hover: DragHandle,
+    /// Instant Replay, while it's on.
+    replay: Option<ReplayBuffer>,
+    /// Capture plans still to try if Replay's FFmpeg quits right after starting.
+    replay_fallbacks: Vec<CapturePlan>,
+    /// Capture settings the running Replay was started with (restart it when they change).
+    replay_config: String,
+    /// Replay was paused for a manual recording: turn it back on once back on Ready.
+    replay_resume: bool,
+    /// Saves still running.
+    replay_saving: u32,
+    /// Saved replays waiting for the Review screen to be free.
+    pending_replays: std::collections::VecDeque<StopOutcome>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -307,6 +324,8 @@ fn main() {
     let initial_qsv = settings.cached_qsv;
     let monitors = enumerate_monitors();
     let ffmpeg = find_ffmpeg();
+    // Leftovers from a crash or a forced shutdown.
+    replay::wipe_all();
     let (tx, rx) = mpsc::channel();
 
     unsafe {
@@ -423,7 +442,7 @@ fn main() {
                 status_banner: init_banner,
                 tray,
                 deactivated_at: None,
-                rebinding: false,
+                rebinding: None,
                 sys_devices: Vec::new(),
                 mic_devices: Vec::new(),
                 window_target: None,
@@ -432,6 +451,12 @@ fn main() {
                 window_watch: None,
                 preview: preview_engine,
                 handle_hover: DragHandle::None,
+                replay: None,
+                replay_fallbacks: Vec::new(),
+                replay_config: String::new(),
+                replay_resume: false,
+                replay_saving: 0,
+                pending_replays: std::collections::VecDeque::new(),
                 rx,
                 tx,
             });
@@ -455,6 +480,7 @@ fn main() {
         }
 
         hotkeys::unregister(hwnd, HK_TOGGLE_RECORD);
+        hotkeys::unregister(hwnd, HK_SAVE_REPLAY);
         if let Some(h) = instance_mutex {
             let _ = CloseHandle(h);
         }
@@ -476,7 +502,7 @@ fn finish_workers(workers: Vec<Worker>, rx: &Receiver<WorkerMsg>) {
         thread::sleep(std::time::Duration::from_millis(20));
     }
     while let Ok(ev) = rx.try_recv() {
-        if let WorkerMsg::RecordingStopped(Ok(out)) = ev {
+        if let WorkerMsg::RecordingStopped(Ok(out)) | WorkerMsg::ReplaySaved(Ok(out)) = ev {
             out.clip.cleanup_temp_files();
         }
     }
@@ -543,7 +569,7 @@ fn toggle_from_tray(app: &mut AppState) {
 /// Build and show the tray right-click menu; returns the chosen command (0 = none).
 /// Must be called while the app state is NOT borrowed (the menu pumps messages).
 fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
-    let Some((rec_label, rec_enabled, close_to_tray, start_hidden)) = with_app(|app| {
+    let Some((rec_label, rec_enabled, close_to_tray, start_hidden, replay_on, replay_checked, replay_label)) = with_app(|app| {
         let key = if app.settings.record_hotkey.is_none() {
             String::new()
         } else {
@@ -555,7 +581,20 @@ fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
             AppMode::Stopping => ("Finishing clip...".to_string(), false),
             AppMode::Review { .. } => (format!("Start recording{key}"), false),
         };
-        (label, enabled, app.settings.minimize_to_tray, app.settings.start_minimized)
+        let replay_key = if app.settings.replay_hotkey.is_none() {
+            String::new()
+        } else {
+            format!(" ({})", hotkeys::label(app.settings.replay_hotkey))
+        };
+        (
+            label,
+            enabled,
+            app.settings.minimize_to_tray,
+            app.settings.start_minimized,
+            app.replay.is_some(),
+            app.replay.is_some() || app.replay_resume,
+            format!("Save replay{replay_key}"),
+        )
     }) else {
         return 0;
     };
@@ -573,6 +612,15 @@ fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
             PCWSTR(rec.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_FOLDER as usize, w!("Open recordings folder"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, checked(replay_checked), IDM_REPLAY as usize, w!("Instant Replay"));
+        let save = crate::util::wide(&replay_label);
+        let _ = AppendMenuW(
+            menu,
+            if replay_on { MF_STRING } else { MF_STRING | MF_GRAYED },
+            IDM_SAVE_REPLAY as usize,
+            PCWSTR(save.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, checked(close_to_tray), IDM_CLOSE_TO_TRAY as usize, w!("Hide to tray when closing"));
         let _ = AppendMenuW(menu, checked(start_hidden), IDM_START_HIDDEN as usize, w!("Start hidden in tray"));
@@ -735,6 +783,7 @@ fn run_area_picker(hwnd: HWND, kind: PickKind) {
             PickResult::Cancelled => {}
         }
         app.settings.save();
+        settle(app);
     });
     show_and_focus(hwnd);
 }
@@ -792,9 +841,32 @@ fn pump(app: &mut AppState) -> bool {
                     out.clip.cleanup_temp_files();
                 }
             }
+            WorkerMsg::ReplaySaved(res) => {
+                app.replay_saving = app.replay_saving.saturating_sub(1);
+                match res {
+                    Ok(out) => {
+                        let busy = !matches!(app.mode, AppMode::Ready | AppMode::Settings) || app.picking;
+                        app.pending_replays.push_back(out);
+                        if busy {
+                            let msg = "Replay saved. It opens when you're done with this clip.";
+                            if window_hidden(app.hwnd) {
+                                app.tray.notify("Replay saved", msg);
+                            } else {
+                                app.status_banner = Some((msg.into(), false));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if window_hidden(app.hwnd) {
+                            app.tray.notify("Replay not saved", &e);
+                        }
+                        app.status_banner = Some((e, true));
+                    }
+                }
+            }
             WorkerMsg::PreviewReady(frame) => {
                 if let AppMode::Review { clip, .. } = &app.mode {
-                    if frame.video_path == clip.video_path {
+                    if frame.video_path == clip.video_path && Some(frame.tag) == active_handle(app).map(handle_tag) {
                         app.renderer.set_preview_frame(frame);
                     }
                 }
@@ -911,6 +983,13 @@ fn pump(app: &mut AppState) -> bool {
         app.window_watch = None;
     }
 
+    if poll_replay(app) {
+        need_repaint = true;
+    }
+    if settle(app) {
+        need_repaint = true;
+    }
+
     match &app.mode {
         AppMode::Recording(_) => need_repaint = true,
         AppMode::Review { exporting: Some(_), .. } => need_repaint = true,
@@ -996,20 +1075,25 @@ unsafe extern "system" fn wnd_proc(
 
         // PrintScreen only sends a key-up.
         WM_KEYUP if wparam.0 == VK_SNAPSHOT.0 as usize => {
-            if with_app(|app| app.rebinding && key_down(app, VK_SNAPSHOT.0 as u32)).unwrap_or(false) {
+            if with_app(|app| app.rebinding.is_some() && key_down(app, VK_SNAPSHOT.0 as u32)).unwrap_or(false) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
 
         // Alt+key while rebinding: no menu beep.
-        WM_SYSCHAR if with_app(|app| app.rebinding).unwrap_or(false) => LRESULT(0),
+        WM_SYSCHAR if with_app(|app| app.rebinding.is_some()).unwrap_or(false) => LRESULT(0),
 
         WM_DISPLAYCHANGE => {
             // A screen was plugged in, unplugged or changed resolution.
             with_app(|app| {
                 if !matches!(app.mode, AppMode::Recording(_)) {
                     app.monitors = enumerate_monitors();
+                }
+                if app.replay.is_some() {
+                    // The screen Replay captures may have changed size or gone.
+                    disarm_replay(app);
+                    arm_replay(app);
                 }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1018,7 +1102,13 @@ unsafe extern "system" fn wnd_proc(
 
         WM_CAPTURECHANGED => {
             // Mouse capture taken away mid-drag (e.g. Alt+Tab): end the trim drag.
-            with_app(|app| app.dragging = DragHandle::None);
+            with_app(|app| {
+                if app.dragging != DragHandle::None {
+                    app.dragging = DragHandle::None;
+                    app.handle_hover = DragHandle::None;
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
 
@@ -1037,6 +1127,16 @@ unsafe extern "system" fn wnd_proc(
             if repaint {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
+            LRESULT(0)
+        }
+
+        WM_HOTKEY if wparam.0 as i32 == HK_SAVE_REPLAY => {
+            with_app(|app| {
+                if !app.picking {
+                    save_replay(app);
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
 
@@ -1169,7 +1269,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         if let Some(src) = source {
                             // The menu pumps messages: show it after releasing the state borrow.
-                            if app.rebinding {
+                            if app.rebinding.is_some() {
                                 cancel_rebind(app);
                             }
                             pending_pick = Some((src, hit.rect));
@@ -1215,11 +1315,16 @@ unsafe extern "system" fn wnd_proc(
             with_app(|app| {
                 {
                     if app.dragging != DragHandle::None {
-                        // Keep showing the handle's frame, now the exact one.
-                        app.handle_hover = app.dragging;
+                        // Keep showing the handle's frame (now the exact one) only if the
+                        // pointer is still on it; let go elsewhere hides the pop-up.
+                        let dragged = app.dragging;
                         app.dragging = DragHandle::None;
+                        app.handle_hover = handle_at(app, mouse_dip(hwnd, lparam));
                         let _ = ReleaseCapture();
-                        request_preview(app, PreviewKind::Exact);
+                        if app.handle_hover == dragged {
+                            request_preview(app, PreviewKind::Exact);
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
             });
@@ -1291,6 +1396,7 @@ unsafe extern "system" fn wnd_proc(
                         hover_action: app.hover_action,
                         status_banner: banner,
                         trim_preview: active_handle(app),
+                        replay_on: app.replay.is_some(),
                     };
                     app.layout = app.renderer.render(hwnd, &snap);
                 }
@@ -1302,7 +1408,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             // "Hide to tray when closing": nothing is lost, the recording/clip stays.
             let hidden = with_app(|app| {
-                if app.settings.minimize_to_tray && app.tray.is_added() {
+                if (app.settings.minimize_to_tray || app.replay.is_some()) && app.tray.is_added() {
                     hide_to_tray(app);
                     true
                 } else {
@@ -1320,7 +1426,7 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 with_app(|app| {
                     app.deactivated_at = Some(std::time::Instant::now());
-                    if app.rebinding {
+                    if app.rebinding.is_some() {
                         cancel_rebind(app);
                     }
                 });
@@ -1362,6 +1468,12 @@ unsafe extern "system" fn wnd_proc(
                                 app.settings.save();
                             });
                         }
+                        IDM_REPLAY => {
+                            with_app(|app| handle_action(app, ActionId::ToggleReplay));
+                        }
+                        IDM_SAVE_REPLAY => {
+                            with_app(save_replay);
+                        }
                         IDM_QUIT => quit(hwnd),
                         _ => {}
                     }
@@ -1400,6 +1512,15 @@ unsafe extern "system" fn wnd_proc(
                     app.settings.save();
                     // Hide first: finishing a stop or cancelling an export can take a moment.
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                    if let Some(r) = app.replay {
+                        r.stop();
+                    }
+                    for p in &app.pending_replays {
+                        p.clip.cleanup_temp_files();
+                    }
+                    if let Some(mut p) = app.preview {
+                        p.reset(); // its FFmpeg may have the clip open
+                    }
                     match app.mode {
                         AppMode::Recording(rec) => {
                             if let Ok(out) = rec.stop() {
@@ -1416,6 +1537,7 @@ unsafe extern "system" fn wnd_proc(
                         AppMode::Ready | AppMode::Settings | AppMode::Stopping => {}
                     }
                     finish_workers(app.workers, &app.rx);
+                    replay::wipe_all();
                 }
             });
             PostQuitMessage(0);
@@ -1478,6 +1600,13 @@ fn active_handle(app: &AppState) -> Option<DragHandle> {
     }
 }
 
+fn handle_tag(h: DragHandle) -> u32 {
+    match h {
+        DragHandle::TrimEnd => 1,
+        _ => 0,
+    }
+}
+
 /// Which trim handle (if any) is under `pt`.
 fn handle_at(app: &AppState, pt: Point2F) -> DragHandle {
     if !matches!(app.mode, AppMode::Review { .. }) {
@@ -1516,7 +1645,12 @@ fn request_preview(app: &mut AppState, kind: PreviewKind) {
         kind,
         width,
         height,
+        tag: handle_tag(which),
     };
+    if app.renderer.preview_tag() != Some(req.tag) {
+        // The other handle's picture would show under this one's time until FFmpeg is done.
+        app.renderer.clear_preview();
+    }
     if let Some(p) = app.preview.as_mut() {
         p.request(req);
     }
@@ -1524,9 +1658,13 @@ fn request_preview(app: &mut AppState, kind: PreviewKind) {
 
 fn handle_action(app: &mut AppState, action: ActionId) {
     // Clicking anything else while waiting for a hotkey cancels the rebind.
-    if app.rebinding {
+    if let Some(t) = app.rebinding {
         cancel_rebind(app);
-        if action == ActionId::RebindRecordHotkey {
+        let same = match t {
+            HotkeyTarget::Record => action == ActionId::RebindRecordHotkey,
+            HotkeyTarget::Replay => action == ActionId::RebindReplayHotkey,
+        };
+        if same {
             return;
         }
     }
@@ -1546,10 +1684,35 @@ fn handle_action(app: &mut AppState, action: ActionId) {
                 app.hover_action = None;
             }
         }
-        ActionId::RebindRecordHotkey => {
-            hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
-            app.rebinding = true;
+        ActionId::RebindRecordHotkey | ActionId::RebindReplayHotkey => {
+            let t = if action == ActionId::RebindRecordHotkey { HotkeyTarget::Record } else { HotkeyTarget::Replay };
+            hotkeys::unregister(app.hwnd, hotkey_id(t));
+            app.rebinding = Some(t);
             app.status_banner = None;
+        }
+        ActionId::CycleReplaySeconds => {
+            let c = settings::REPLAY_CHOICES;
+            let i = c.iter().position(|&v| v == app.settings.replay_seconds).map_or(1, |i| (i + 1) % c.len());
+            app.settings.replay_seconds = c[i];
+            app.settings.save();
+        }
+        ActionId::ToggleReplay => {
+            if matches!(app.mode, AppMode::Recording(_) | AppMode::Stopping) {
+                // One capture at a time: decide now, start it once this recording is done.
+                app.replay_resume = !app.replay_resume;
+                let msg = if app.replay_resume {
+                    "Instant Replay turns on when this recording ends."
+                } else {
+                    "Instant Replay stays off."
+                };
+                app.status_banner = Some((msg.into(), false));
+            } else if app.replay.is_some() {
+                disarm_replay(app);
+                app.replay_resume = false;
+                app.status_banner = Some(("Instant Replay is off.".into(), false));
+            } else {
+                arm_replay(app);
+            }
         }
         // Handled in WM_LBUTTONDOWN (the menu must run outside the state borrow).
         ActionId::PickSysDevice | ActionId::PickMicDevice | ActionId::PickWindow | ActionId::PickRegion => {}
@@ -1675,6 +1838,9 @@ fn handle_action(app: &mut AppState, action: ActionId) {
         }
         ActionId::NewRecording => {
             let prev = std::mem::replace(&mut app.mode, AppMode::Ready);
+            if let Some(p) = app.preview.as_mut() {
+                p.reset(); // its FFmpeg may have the clip open
+            }
             if let AppMode::Review { clip, exporting, .. } = prev {
                 if let Some(job) = exporting {
                     // Signal cancellation; the export worker kills FFmpeg and deletes temp files
@@ -1694,6 +1860,7 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             }
         }
     }
+    settle(app);
 }
 
 /// The record hotkey: start from Ready (or Settings), stop while recording.
@@ -1709,14 +1876,33 @@ fn toggle_recording(app: &mut AppState) {
     }
 }
 
+fn hotkey_id(t: HotkeyTarget) -> i32 {
+    match t {
+        HotkeyTarget::Record => HK_TOGGLE_RECORD,
+        HotkeyTarget::Replay => HK_SAVE_REPLAY,
+    }
+}
+
+fn hotkey_of(settings: &Settings, t: HotkeyTarget) -> Hotkey {
+    match t {
+        HotkeyTarget::Record => settings.record_hotkey,
+        HotkeyTarget::Replay => settings.replay_hotkey,
+    }
+}
+
+/// Whether the hotkey should be registered right now (Save Replay only while Replay is on).
+fn hotkey_active(app: &AppState, t: HotkeyTarget) -> bool {
+    t == HotkeyTarget::Record || app.replay.is_some()
+}
+
 /// Stop waiting for a new hotkey and put the old one back.
 fn cancel_rebind(app: &mut AppState) {
-    app.rebinding = false;
-    if !hotkeys::register(app.hwnd, HK_TOGGLE_RECORD, app.settings.record_hotkey) {
-        app.status_banner = Some((
-            format!("{} is taken by another app.", hotkeys::label(app.settings.record_hotkey)),
-            true,
-        ));
+    let Some(t) = app.rebinding.take() else {
+        return;
+    };
+    let hk = hotkey_of(&app.settings, t);
+    if hotkey_active(app, t) && !hotkeys::register(app.hwnd, hotkey_id(t), hk) {
+        app.status_banner = Some((format!("{} is taken by another app.", hotkeys::label(hk)), true));
     }
 }
 
@@ -1727,7 +1913,7 @@ fn ok_without_modifier(vk: u32) -> bool {
 
 /// Keyboard input to the window. Returns whether it was used.
 fn key_down(app: &mut AppState, vk: u32) -> bool {
-    if !app.rebinding {
+    let Some(target) = app.rebinding else {
         if vk == VK_ESCAPE.0 as u32 {
             let action = if matches!(app.mode, AppMode::Settings) {
                 ActionId::CloseSettings
@@ -1738,7 +1924,7 @@ fn key_down(app: &mut AppState, vk: u32) -> bool {
             return true;
         }
         return false;
-    }
+    };
     if vk == VK_ESCAPE.0 as u32 {
         cancel_rebind(app);
         return true;
@@ -1746,23 +1932,38 @@ fn key_down(app: &mut AppState, vk: u32) -> bool {
     if hotkeys::is_modifier_key(vk) {
         return true; // wait for the real key
     }
+    let id = hotkey_id(target);
+    let set = |settings: &mut Settings, hk: Hotkey| match target {
+        HotkeyTarget::Record => settings.record_hotkey = hk,
+        HotkeyTarget::Replay => settings.replay_hotkey = hk,
+    };
     if vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32 {
-        app.rebinding = false;
-        app.settings.record_hotkey = Hotkey::NONE;
+        app.rebinding = None;
+        set(&mut app.settings, Hotkey::NONE);
         app.settings.save();
-        hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
-        app.status_banner = Some(("No hotkey now. Use the Start button or the tray menu.".into(), false));
+        hotkeys::unregister(app.hwnd, id);
+        let msg = match target {
+            HotkeyTarget::Record => "No hotkey now. Use the Start button or the tray menu.",
+            HotkeyTarget::Replay => "No replay hotkey now. Save replays from the tray menu.",
+        };
+        app.status_banner = Some((msg.into(), false));
         return true;
     }
     let hk = hotkeys::from_key_press(vk);
     let name = hotkeys::label(hk);
+    let other = match target {
+        HotkeyTarget::Record => app.settings.replay_hotkey,
+        HotkeyTarget::Replay => app.settings.record_hotkey,
+    };
     let problem = if hk.modifiers == 0 && !ok_without_modifier(vk) {
         Some(format!(
             "{name} on its own would stop working in every other app. Add Ctrl, Alt or Shift."
         ))
     } else if hk.modifiers == MOD_ALT.0 && vk == VK_F4.0 as u32 {
         Some("Alt+F4 closes windows. Pick another combo.".into())
-    } else if !hotkeys::register(app.hwnd, HK_TOGGLE_RECORD, hk) {
+    } else if hk == other {
+        Some(format!("{name} is already the other hotkey. Pick a different one."))
+    } else if !hotkeys::register(app.hwnd, id, hk) {
         Some(format!("{name} is taken by another app or by Windows. Try another."))
     } else {
         None
@@ -1770,12 +1971,16 @@ fn key_down(app: &mut AppState, vk: u32) -> bool {
     match problem {
         Some(msg) => {
             // Keep waiting so the user can just press another combo.
-            hotkeys::unregister(app.hwnd, HK_TOGGLE_RECORD);
+            hotkeys::unregister(app.hwnd, id);
             app.status_banner = Some((msg, true));
         }
         None => {
-            app.rebinding = false;
-            app.settings.record_hotkey = hk;
+            if !hotkey_active(app, target) {
+                // It's free; it gets registered when Instant Replay is turned on.
+                hotkeys::unregister(app.hwnd, id);
+            }
+            app.rebinding = None;
+            set(&mut app.settings, hk);
             app.settings.save();
             app.status_banner = Some((format!("Hotkey set to {name}."), false));
         }
@@ -1896,6 +2101,11 @@ fn start_recording(app: &mut AppState) {
         }),
         _ => None,
     };
+    if app.replay.is_some() {
+        // One capture at a time: Replay comes back on afterwards (see `settle`).
+        disarm_replay(app);
+        app.replay_resume = true;
+    }
     let mut plans = plans_for(app, &spec.plan_monitor());
     app.record_spec = Some(spec);
     let first = plans.remove(0);
@@ -1927,6 +2137,195 @@ fn start_recording_with(app: &mut AppState, plan: CapturePlan, mut fallbacks: Ve
             Err(_) => plan = fallbacks.remove(0),
         }
     }
+}
+
+/// The capture settings Replay depends on; a change means Replay restarts with them.
+fn replay_config(app: &AppState) -> String {
+    let s = &app.settings;
+    format!(
+        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}",
+        s.capture_mode,
+        s.monitor_index,
+        s.resolution,
+        s.fps,
+        s.quality,
+        s.capture_system_audio,
+        s.capture_mic,
+        s.sys_audio_device_id,
+        s.mic_device_id,
+        s.last_region,
+        s.replay_seconds,
+        app.window_target.as_ref().map(|t| t.hwnd_raw),
+        app.monitors.len()
+    )
+}
+
+/// Turn Instant Replay on with the current capture settings.
+fn arm_replay(app: &mut AppState) {
+    let Some(ffmpeg) = app.ffmpeg.clone() else {
+        app.status_banner = Some(("FFmpeg is required for Instant Replay.".into(), true));
+        return;
+    };
+    app.monitors = enumerate_monitors();
+    if app.settings.monitor_index >= app.monitors.len() {
+        app.settings.monitor_index = 0;
+    }
+    let spec = match resolve_spec(app) {
+        Ok(s) => s,
+        Err(e) => {
+            app.status_banner = Some((format!("Instant Replay: {e}"), true));
+            return;
+        }
+    };
+    let mut plans = plans_for(app, &spec.plan_monitor());
+    let mut last_err = String::new();
+    while !plans.is_empty() {
+        let plan = plans.remove(0);
+        match ReplayBuffer::start(&ffmpeg, plan, &spec, &app.settings) {
+            Ok(r) => {
+                let problems = r.audio_problems().join(" ");
+                app.replay = Some(r);
+                app.replay_fallbacks = plans;
+                app.record_spec = Some(spec);
+                app.replay_config = replay_config(app);
+                app.replay_resume = false;
+                let hk = app.settings.replay_hotkey;
+                let secs = app.settings.replay_seconds;
+                app.status_banner = Some(if !hk.is_none() && !hotkeys::register(app.hwnd, HK_SAVE_REPLAY, hk) {
+                    (
+                        format!("Instant Replay is on, but {} is taken by another app. Pick another key in Settings, or save from the tray menu.", hotkeys::label(hk)),
+                        true,
+                    )
+                } else if !problems.is_empty() {
+                    (format!("Instant Replay is on without some audio. {problems}"), true)
+                } else if hk.is_none() {
+                    (format!("Instant Replay is on: keeping the last {secs} s. Save it from the tray menu."), false)
+                } else {
+                    (format!("Instant Replay is on: press {} to save the last {secs} s.", hotkeys::label(hk)), false)
+                });
+                return;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    app.status_banner = Some((format!("Instant Replay couldn't start. {last_err}"), true));
+}
+
+/// Turn Instant Replay off (stops FFmpeg and deletes the buffer; takes up to ~2 s).
+fn disarm_replay(app: &mut AppState) {
+    hotkeys::unregister(app.hwnd, HK_SAVE_REPLAY);
+    if let Some(r) = app.replay.take() {
+        r.stop();
+    }
+    app.replay_fallbacks.clear();
+}
+
+/// Save what Instant Replay holds right now (runs in the background).
+fn save_replay(app: &mut AppState) {
+    let Some(r) = app.replay.as_ref() else {
+        return;
+    };
+    let pressed_at = std::time::Instant::now();
+    let fg = unsafe { GetForegroundWindow() };
+    let title = if fg == app.hwnd || fg.0.is_null() {
+        None
+    } else {
+        Some(capture_target::window_title(fg)).filter(|t| !t.is_empty())
+    };
+    let job = r.saver(pressed_at, title);
+    let secs = r.seconds();
+    app.replay_saving += 1;
+    if !window_hidden(app.hwnd) {
+        app.status_banner = Some((format!("Saving the last {secs} s..."), false));
+    }
+    let tx = app.tx.clone();
+    let hwnd_raw = app.hwnd.0 as isize;
+    let handle = thread::spawn(move || {
+        let _ = tx.send(WorkerMsg::ReplaySaved(job()));
+        wake_ui(hwnd_raw);
+    });
+    app.workers.push(Worker { handle, cancel: None });
+}
+
+/// Replay's FFmpeg quit by itself: try the next capture plan, or turn Replay off and say why.
+/// Returns whether to repaint.
+fn poll_replay(app: &mut AppState) -> bool {
+    let failed = match app.replay.as_mut() {
+        Some(r) => r.poll_failure().map(|e| (e, r.elapsed_secs())),
+        None => return false,
+    };
+    let Some((err, elapsed)) = failed else {
+        return false;
+    };
+    let mut fallbacks = std::mem::take(&mut app.replay_fallbacks);
+    disarm_replay(app);
+    if elapsed < EARLY_FAILURE_SECS && !fallbacks.is_empty() {
+        if let (Some(ffmpeg), Some(spec)) = (app.ffmpeg.clone(), app.record_spec.clone()) {
+            while !fallbacks.is_empty() {
+                let plan = fallbacks.remove(0);
+                if let Ok(r) = ReplayBuffer::start(&ffmpeg, plan, &spec, &app.settings) {
+                    app.replay = Some(r);
+                    app.replay_fallbacks = fallbacks;
+                    app.replay_config = replay_config(app);
+                    if !app.settings.replay_hotkey.is_none() {
+                        hotkeys::register(app.hwnd, HK_SAVE_REPLAY, app.settings.replay_hotkey);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    if window_hidden(app.hwnd) {
+        app.tray.notify("Instant Replay stopped", &err);
+    }
+    app.status_banner = Some((err, true));
+    true
+}
+
+/// Bring state in line after anything changed: open a waiting replay on the Review screen,
+/// turn Replay back on after a manual recording, restart it when capture settings changed.
+/// Returns whether to repaint.
+fn settle(app: &mut AppState) -> bool {
+    let mut changed = false;
+    let idle = matches!(app.mode, AppMode::Ready | AppMode::Settings) && !app.picking && app.rebinding.is_none();
+    if idle {
+        if let Some(out) = app.pending_replays.pop_front() {
+            let secs = out.clip.trim_end - out.clip.trim_start;
+            let mut msg = format!("Saved the last {secs:.0} s. Trim it, then save it for Discord.");
+            for w in &out.warnings {
+                msg.push(' ');
+                msg.push_str(w);
+            }
+            if window_hidden(app.hwnd) {
+                app.tray.notify("Replay saved", "Click here to trim and share it.");
+            }
+            app.status_banner = Some((msg, !out.warnings.is_empty()));
+            app.hover_action = None;
+            app.mode = AppMode::Review {
+                clip: out.clip,
+                exporting: None,
+                last_export: None,
+            };
+            changed = true;
+        }
+    }
+    let idle = matches!(app.mode, AppMode::Ready | AppMode::Settings | AppMode::Review { .. }) && !app.picking;
+    if idle && app.replay_resume && app.replay.is_none() {
+        let banner = app.status_banner.take();
+        arm_replay(app);
+        if app.replay.is_some() {
+            // Keep whatever the screen was saying (e.g. a finished export).
+            app.status_banner = banner;
+        }
+        app.replay_resume = false;
+        changed = true;
+    }
+    if app.replay.is_some() && matches!(app.mode, AppMode::Ready | AppMode::Settings) && replay_config(app) != app.replay_config {
+        disarm_replay(app);
+        arm_replay(app);
+        changed = true;
+    }
+    changed
 }
 
 fn stop_recording(app: &mut AppState) {

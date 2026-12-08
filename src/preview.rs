@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -27,12 +27,15 @@ pub struct PreviewRequest {
     pub kind: PreviewKind,
     pub width: u32,
     pub height: u32,
+    /// Caller's label, handed back on the frame (which trim handle asked).
+    pub tag: u32,
 }
 
 /// A decoded frame: top-down BGRA, `width * height * 4` bytes.
 #[derive(Debug, Clone)]
 pub struct PreviewFrame {
     pub video_path: PathBuf,
+    pub tag: u32,
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
@@ -40,6 +43,9 @@ pub struct PreviewFrame {
 
 pub struct PreviewEngine {
     slot: Arc<(Mutex<Option<PreviewRequest>>, Condvar)>,
+    /// The FFmpeg running now, and a count bumped by each reset so a run that started just
+    /// before a reset kills itself instead of keeping the clip file open.
+    running: Arc<Mutex<(u64, Option<Child>)>>,
     /// The last request sent, so repeats (mouse moved without the time changing) are skipped.
     last: Option<PreviewRequest>,
 }
@@ -49,15 +55,19 @@ impl PreviewEngine {
     pub fn start(ffmpeg: PathBuf, deliver: impl Fn(PreviewFrame) + Send + 'static) -> Self {
         let slot: Arc<(Mutex<Option<PreviewRequest>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let worker_slot = slot.clone();
+        let running: Arc<Mutex<(u64, Option<Child>)>> = Arc::new(Mutex::new((0, None)));
+        let worker_running = running.clone();
         let _ = std::thread::Builder::new().name("preview".into()).spawn(move || loop {
-            let req = {
+            let (req, generation) = {
                 let (lock, cvar) = &*worker_slot;
                 let Ok(mut g) = lock.lock() else {
                     return;
                 };
                 loop {
                     if let Some(r) = g.take() {
-                        break r;
+                        // Read while holding the slot lock: a reset after this bumps it.
+                        let generation = worker_running.lock().map_or(0, |r| r.0);
+                        break (r, generation);
                     }
                     g = match cvar.wait(g) {
                         Ok(g) => g,
@@ -65,11 +75,11 @@ impl PreviewEngine {
                     };
                 }
             };
-            if let Some(frame) = grab_frame(&ffmpeg, &req) {
+            if let Some(frame) = grab_frame(&ffmpeg, &req, &worker_running, generation) {
                 deliver(frame);
             }
         });
-        PreviewEngine { slot, last: None }
+        PreviewEngine { slot, running, last: None }
     }
 
     pub fn request(&mut self, req: PreviewRequest) {
@@ -85,10 +95,18 @@ impl PreviewEngine {
     }
 
     /// Forget the last request (a new clip, or the same frame should be fetched again).
+    /// Also stops a running FFmpeg, so the clip file is free to delete right after.
     pub fn reset(&mut self) {
         self.last = None;
         if let Ok(mut g) = self.slot.0.lock() {
             *g = None;
+            if let Ok(mut r) = self.running.lock() {
+                r.0 += 1;
+                if let Some(mut child) = r.1.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
     }
 }
@@ -126,7 +144,12 @@ fn ffmpeg_args(req: &PreviewRequest) -> Vec<String> {
     a
 }
 
-fn grab_frame(ffmpeg: &Path, req: &PreviewRequest) -> Option<PreviewFrame> {
+fn grab_frame(
+    ffmpeg: &Path,
+    req: &PreviewRequest,
+    running: &Mutex<(u64, Option<Child>)>,
+    generation: u64,
+) -> Option<PreviewFrame> {
     let mut child = Command::new(ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
         .args(ffmpeg_args(req))
@@ -136,15 +159,34 @@ fn grab_frame(ffmpeg: &Path, req: &PreviewRequest) -> Option<PreviewFrame> {
         .spawn()
         .ok()?;
     crate::util::kill_with_app(&child);
+    let stdout = child.stdout.take();
+    {
+        let mut r = running.lock().ok()?;
+        if r.0 != generation {
+            // Reset while starting: the clip may be about to be deleted.
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        r.1 = Some(child);
+    }
     let want = (req.width * req.height * 4) as usize;
     let mut bgra = Vec::with_capacity(want);
-    if let Some(mut out) = child.stdout.take() {
+    if let Some(mut out) = stdout {
         let _ = out.read_to_end(&mut bgra);
     }
+    let mut child = {
+        let mut r = running.lock().ok()?;
+        if r.0 != generation {
+            return None; // reset killed and reaped it
+        }
+        r.1.take()?
+    };
     let _ = child.wait();
     // A short read means the seek landed past the end or the file is unreadable: skip it.
     (bgra.len() == want).then(|| PreviewFrame {
         video_path: req.video_path.clone(),
+        tag: req.tag,
         width: req.width,
         height: req.height,
         bgra,
@@ -171,6 +213,7 @@ mod tests {
             kind: PreviewKind::Drag,
             width: 448,
             height: 252,
+            tag: 0,
         };
         let a = ffmpeg_args(&r).join(" ");
         assert!(a.contains("-skip_frame nokey -ss 1.250 -i a.mkv"), "{a}");

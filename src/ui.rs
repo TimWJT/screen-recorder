@@ -27,6 +27,7 @@ use crate::preview::PreviewFrame;
 use crate::recorder::RecordedClip;
 use crate::capture_target::CaptureMode;
 use crate::settings::{QualityPreset, Settings};
+use crate::hotkeys::HotkeyTarget;
 use crate::util::{format_bytes, format_time};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,9 @@ pub enum ActionId {
     OpenSettings,
     CloseSettings,
     RebindRecordHotkey,
+    RebindReplayHotkey,
+    CycleReplaySeconds,
+    ToggleReplay,
     PickSysDevice,
     PickMicDevice,
     ToggleCloseToTray,
@@ -83,7 +87,7 @@ pub enum AppView<'a> {
     Ready,
     Settings {
         /// Waiting for the user to press a new hotkey.
-        rebinding: bool,
+        rebinding: Option<HotkeyTarget>,
         sys_device: &'a str,
         mic_device: &'a str,
     },
@@ -124,6 +128,8 @@ pub struct UiSnapshot<'a> {
     pub status_banner: Option<(&'a str, bool)>, // (message, is_error)
     /// Review screen: show the frame at this trim handle (dragged or hovered).
     pub trim_preview: Option<DragHandle>,
+    /// Instant Replay is running.
+    pub replay_on: bool,
 }
 
 /// Largest trim preview pop-up, in DIPs (16:9; other shapes fit inside it).
@@ -235,6 +241,11 @@ impl Renderer {
     pub fn set_preview_frame(&mut self, frame: PreviewFrame) {
         self.preview_frame = Some(frame);
         self.preview_bitmap = None;
+    }
+
+    /// Which request the shown preview frame answered.
+    pub fn preview_tag(&self) -> Option<u32> {
+        self.preview_frame.as_ref().map(|f| f.tag)
     }
 
     pub fn clear_preview(&mut self) {
@@ -604,7 +615,7 @@ impl Renderer {
                     y += 108.0;
 
                     // --- Smart Features Card ---
-                    let card3 = rect(pad, y, w - pad, y + 128.0);
+                    let card3 = rect(pad, y, w - pad, y + 158.0);
                     self.draw_card(&rt, card3);
                     self.draw_text(
                         &rt,
@@ -654,6 +665,29 @@ impl Renderer {
                         action: ActionId::ToggleAutoCopy,
                     });
 
+                    let replay_r = rect(pad + 14.0, y + 122.0, w - pad - 14.0, y + 148.0);
+                    let replay_key = snap.settings.replay_hotkey;
+                    let replay_label = if replay_key.is_none() {
+                        format!("Instant Replay (keeps last {} s)", snap.settings.replay_seconds)
+                    } else {
+                        format!(
+                            "Instant Replay ({} saves last {} s)",
+                            crate::hotkeys::label(replay_key),
+                            snap.settings.replay_seconds
+                        )
+                    };
+                    self.draw_toggle_row(
+                        &rt,
+                        replay_r,
+                        &replay_label,
+                        snap.replay_on,
+                        snap.hover_action == Some(ActionId::ToggleReplay),
+                    );
+                    layout.hits.push(HitBox {
+                        rect: replay_r,
+                        action: ActionId::ToggleReplay,
+                    });
+
                     // --- Big Record CTA at bottom ---
                     let rec_r = rect(pad, h - 72.0, w - pad, h - 22.0);
                     self.draw_button(
@@ -677,61 +711,91 @@ impl Renderer {
                     sys_device,
                     mic_device,
                 } => {
-                    let row_label_w = 150.0;
-
                     // --- Hotkey Card ---
-                    let card1 = rect(pad, y, w - pad, y + 104.0);
+                    let card1 = rect(pad, y, w - pad, y + 150.0);
                     self.draw_card(&rt, card1);
                     self.draw_text(
                         &rt,
-                        "HOTKEY",
+                        "HOTKEYS",
                         &self.fmt_section,
                         rect(pad + 14.0, y + 10.0, w - pad, y + 28.0),
                         MUTED,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
-                    self.draw_text(
-                        &rt,
-                        "Start / stop recording",
-                        &self.fmt_body,
-                        rect(pad + 18.0, y + 34.0, pad + 14.0 + row_label_w + 30.0, y + 70.0),
-                        TEXT,
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                    );
-                    let hk_r = rect(w - pad - 14.0 - 170.0, y + 34.0, w - pad - 14.0, y + 70.0);
-                    if *rebinding {
-                        self.draw_button(&rt, hk_r, "Press a key...", DISCORD, DISCORD, TEXT, false, true);
-                    } else {
-                        self.draw_button(
+                    let replay_hotkey = crate::hotkeys::label(snap.settings.replay_hotkey);
+                    let right = w - pad - 14.0;
+                    let secs_w = 72.0;
+                    let rows = [
+                        (
+                            "Start / stop recording",
+                            hotkey.as_str(),
+                            HotkeyTarget::Record,
+                            ActionId::RebindRecordHotkey,
+                            rect(right - 170.0, y + 34.0, right, y + 70.0),
+                        ),
+                        (
+                            "Save replay",
+                            replay_hotkey.as_str(),
+                            HotkeyTarget::Replay,
+                            ActionId::RebindReplayHotkey,
+                            rect(right - 170.0, y + 76.0, right - secs_w - 8.0, y + 112.0),
+                        ),
+                    ];
+                    for (label, key, target, action, hk_r) in rows {
+                        self.draw_text(
                             &rt,
-                            hk_r,
-                            &hotkey,
-                            BTN_BG,
-                            BTN_HOVER,
+                            label,
+                            &self.fmt_body,
+                            rect(pad + 18.0, hk_r.top, hk_r.left - 8.0, hk_r.bottom),
                             TEXT,
-                            snap.hover_action == Some(ActionId::RebindRecordHotkey),
-                            true,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
                         );
+                        if *rebinding == Some(target) {
+                            self.draw_button(&rt, hk_r, "Press a key...", DISCORD, DISCORD, TEXT, false, true);
+                        } else {
+                            self.draw_button(
+                                &rt,
+                                hk_r,
+                                if key.is_empty() { "None" } else { key },
+                                BTN_BG,
+                                BTN_HOVER,
+                                TEXT,
+                                snap.hover_action == Some(action),
+                                true,
+                            );
+                        }
+                        layout.hits.push(HitBox { rect: hk_r, action });
                     }
+                    let secs_r = rect(right - secs_w, y + 76.0, right, y + 112.0);
+                    self.draw_button(
+                        &rt,
+                        secs_r,
+                        &format!("{} s", snap.settings.replay_seconds),
+                        BTN_BG,
+                        BTN_HOVER,
+                        TEXT,
+                        snap.hover_action == Some(ActionId::CycleReplaySeconds),
+                        true,
+                    );
                     layout.hits.push(HitBox {
-                        rect: hk_r,
-                        action: ActionId::RebindRecordHotkey,
+                        rect: secs_r,
+                        action: ActionId::CycleReplaySeconds,
                     });
-                    let hint = if *rebinding {
+                    let hint = if rebinding.is_some() {
                         "Press a key combo  ·  Esc cancel  ·  Backspace removes the hotkey"
                     } else {
-                        "Click the key to change it. It works even when this window is hidden."
+                        "Click a key to change it. They work even when this window is hidden."
                     };
                     self.draw_text(
                         &rt,
                         hint,
                         &self.fmt_small,
-                        rect(pad + 18.0, y + 74.0, w - pad - 14.0, y + 96.0),
-                        if *rebinding { TEXT } else { MUTED },
+                        rect(pad + 18.0, y + 118.0, w - pad - 14.0, y + 140.0),
+                        if rebinding.is_some() { TEXT } else { MUTED },
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
 
-                    y += 116.0;
+                    y += 162.0;
 
                     // --- Audio Devices Card ---
                     let card2 = rect(pad, y, w - pad, y + 126.0);

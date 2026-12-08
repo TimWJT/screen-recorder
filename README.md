@@ -10,6 +10,7 @@ An ultra-lightweight, zero-bloat native Windows screen recorder built in Rust + 
 - **Hide From Capture:** Uses `WDA_EXCLUDEFROMCAPTURE` so the recorder window is invisible in recordings.
 - **One-click Save for Discord:** Auto-fits any clip under **10 MB (Discord Free)** or **50 MB (Discord Nitro)** with adaptive bitrate/resolution scaling + `+faststart` MP4, and automatically copies the file to your clipboard (`CF_HDROP`) so you can press **`Ctrl+V`** straight into Discord.
 - **Global Hotkey:** Press **`F9`** anywhere to start/stop recording.
+- **Instant Replay:** Turn it on and press **`F10`** to save the last 15-90 seconds you just saw, straight into trim and Discord export.
 
 ## Build & Run
 Requires Rust (`cargo`) and `ffmpeg.exe` on `PATH` (or next to `screen-recorder.exe`).

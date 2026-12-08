@@ -58,6 +58,7 @@ pub struct Hotkey {
 
 impl Hotkey {
     pub const F9: Hotkey = Hotkey { modifiers: 0, vk: 0x78 };
+    pub const F10: Hotkey = Hotkey { modifiers: 0, vk: 0x79 };
     pub const NONE: Hotkey = Hotkey { modifiers: 0, vk: 0 };
 
     pub fn is_none(self) -> bool {
@@ -68,6 +69,17 @@ impl Hotkey {
 fn default_record_hotkey() -> Hotkey {
     Hotkey::F9
 }
+
+fn default_replay_hotkey() -> Hotkey {
+    Hotkey::F10
+}
+
+fn default_replay_seconds() -> u32 {
+    30
+}
+
+/// Instant Replay lengths offered in Settings.
+pub const REPLAY_CHOICES: [u32; 4] = [15, 30, 60, 90];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -110,6 +122,13 @@ pub struct Settings {
     /// The last dragged region, so re-recording the same area is one click.
     #[serde(default)]
     pub last_region: Option<RegionRect>,
+    /// Saves the Instant Replay buffer (only registered while Replay is on).
+    #[serde(default = "default_replay_hotkey")]
+    pub replay_hotkey: Hotkey,
+    /// How many seconds Instant Replay keeps. (Whether it's on is never saved: it's never
+    /// switched on by itself at launch.)
+    #[serde(default = "default_replay_seconds")]
+    pub replay_seconds: u32,
 }
 
 impl Default for Settings {
@@ -135,6 +154,8 @@ impl Default for Settings {
             mic_device_id: None,
             capture_mode: CaptureMode::Monitor,
             last_region: None,
+            replay_hotkey: Hotkey::F10,
+            replay_seconds: 30,
         }
     }
 }
@@ -241,6 +262,13 @@ mod tests {
         );
         assert_eq!(s.capture_mode, CaptureMode::Region);
         assert_eq!(s.last_region.map(|r| r.width), Some(640));
+    }
+
+    #[test]
+    fn old_settings_file_gets_replay_defaults() {
+        let s = Settings::from_json_lenient(r#"{"fps": 30}"#);
+        assert_eq!(s.replay_hotkey, Hotkey::F10);
+        assert_eq!(s.replay_seconds, 30);
     }
 
     #[test]

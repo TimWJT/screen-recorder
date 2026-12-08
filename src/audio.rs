@@ -3,11 +3,12 @@
 //! Writing silent frames during loopback idle periods keeps the WAV timeline 100% locked to wall-clock
 //! video time even when no desktop audio is playing.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -136,7 +137,10 @@ impl AudioCapture {
 
         let handle = thread::Builder::new()
             .name(format!("wasapi-{source:?}"))
-            .spawn(move || run_capture(source, device_id, &path_c, stop_c, level_c, reference))
+            .spawn(move || {
+                let mut sink = WavSink { path: path_c, writer: None };
+                run_capture(source, device_id, &mut sink, stop_c, level_c, reference)
+            })
             .map_err(|e| format!("Failed to spawn audio thread: {e}"))?;
 
         Ok(Self {
@@ -176,10 +180,212 @@ impl AudioCapture {
     }
 }
 
+/// Where captured 16-bit stereo frames go: a WAV file (recordings) or a memory ring (replay).
+trait FrameSink {
+    fn begin(&mut self, sample_rate: u32, start: Instant) -> Result<(), String>;
+    fn push(&mut self, pcm: &[u8], total: &mut u64, writing: &mut bool, problem: &mut Option<String>);
+    /// The device went away partway; `at` = seconds of audio before that.
+    fn lost(&mut self, _at: f64) {}
+    fn finish(&mut self, sample_rate: u32, total: u64) -> Result<(), String>;
+}
+
+struct WavSink {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+}
+
+impl FrameSink for WavSink {
+    fn begin(&mut self, sample_rate: u32, _start: Instant) -> Result<(), String> {
+        let file = File::create(&self.path).map_err(|e| format!("Create WAV: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        write_wav_header(&mut writer, sample_rate, 2, 16, 0).map_err(|e| format!("Write WAV header: {e}"))?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    fn push(&mut self, pcm: &[u8], total: &mut u64, writing: &mut bool, problem: &mut Option<String>) {
+        if let Some(w) = self.writer.as_mut() {
+            write_frames(w, pcm, total, writing, problem);
+        }
+    }
+
+    fn finish(&mut self, sample_rate: u32, total: u64) -> Result<(), String> {
+        let Some(mut writer) = self.writer.take() else {
+            return Ok(());
+        };
+        let data_bytes = total * 4;
+        writer.flush().map_err(|e| format!("Flush WAV: {e}"))?;
+        let mut inner = writer.into_inner().map_err(|e| format!("Into inner WAV: {e}"))?;
+        inner.seek(SeekFrom::Start(0)).map_err(|e| format!("Seek WAV: {e}"))?;
+        write_wav_header(&mut inner, sample_rate, 2, 16, data_bytes.min(WAV_MAX_DATA_BYTES) as u32)
+            .map_err(|e| format!("Finalize WAV header: {e}"))?;
+        let _ = inner.flush();
+        Ok(())
+    }
+}
+
+/// The last few seconds of one audio source, in memory (Instant Replay).
+pub struct AudioRing {
+    sample_rate: u32,
+    /// When frame 0 was captured. Frame `k` happened at `start + k / sample_rate`.
+    start: Option<Instant>,
+    /// 16-bit stereo frames (4 bytes each), oldest first.
+    buf: VecDeque<u8>,
+    keep_secs: u32,
+    max_bytes: usize,
+    /// Frames ever pushed, including padded silence.
+    total_frames: u64,
+    /// Set when the device went away; the rest is silence.
+    pub problem: Option<String>,
+}
+
+impl AudioRing {
+    pub fn new(keep_secs: u32) -> Self {
+        AudioRing {
+            sample_rate: 48_000,
+            start: None,
+            buf: VecDeque::new(),
+            keep_secs,
+            max_bytes: 0,
+            total_frames: 0,
+            problem: None,
+        }
+    }
+
+    fn reset(&mut self, sample_rate: u32, start: Instant) {
+        self.sample_rate = sample_rate.max(1);
+        self.start = Some(start);
+        self.buf.clear();
+        self.max_bytes = self.keep_secs as usize * self.sample_rate as usize * 4;
+        self.total_frames = 0;
+        self.problem = None;
+    }
+
+    fn push(&mut self, pcm: &[u8]) {
+        let n = pcm.len() / 4 * 4;
+        self.buf.extend(&pcm[..n]);
+        let over = self.buf.len().saturating_sub(self.max_bytes) / 4 * 4;
+        self.buf.drain(..over);
+        self.total_frames += n as u64 / 4;
+    }
+
+    /// Up to `secs` of audio starting at wall-clock `from`. If that moment is before capture
+    /// began or already dropped, the gap is filled with silence so the audio still lines up
+    /// with the video from its first frame (export can't delay audio, only skip into it).
+    fn slice(&self, from: Instant, secs: f64) -> Option<Vec<u8>> {
+        let start = self.start?;
+        let rate = self.sample_rate as f64;
+        let rel = match from.checked_duration_since(start) {
+            Some(d) => d.as_secs_f64(),
+            None => -start.duration_since(from).as_secs_f64(),
+        };
+        let want = (rel * rate).round() as i64;
+        let held = (self.buf.len() / 4) as i64;
+        let first = self.total_frames as i64 - held;
+        let begin = want.max(first);
+        if begin >= self.total_frames as i64 {
+            return None;
+        }
+        // A little extra at the end: export trims to the video anyway.
+        let end = (want + (secs * rate).ceil() as i64 + self.sample_rate as i64 / 10).min(self.total_frames as i64);
+        let gap = ((begin - want) as usize).min(self.sample_rate as usize * 600);
+        let from_byte = ((begin - first) * 4) as usize;
+        let to_byte = ((end.max(begin) - first) * 4) as usize;
+        let mut pcm = vec![0u8; gap * 4];
+        pcm.extend(self.buf.range(from_byte..to_byte));
+        Some(pcm)
+    }
+
+    /// Write the audio for `secs` seconds from `from` as a WAV whose start lines up with
+    /// `from` (so its offset against the video is 0).
+    pub fn snapshot_wav(ring: &Mutex<AudioRing>, from: Instant, secs: f64, out_path: &Path) -> Result<PathBuf, String> {
+        let (pcm, rate) = {
+            let r = ring.lock().map_err(|_| "audio buffer unavailable".to_string())?;
+            let pcm = r.slice(from, secs).ok_or("no audio in the buffer for that moment")?;
+            (pcm, r.sample_rate)
+        };
+        let mut f = BufWriter::new(File::create(out_path).map_err(|e| format!("Create WAV: {e}"))?);
+        write_wav_header(&mut f, rate, 2, 16, pcm.len() as u32)
+            .and_then(|_| f.write_all(&pcm))
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("Write WAV: {e}"))?;
+        Ok(out_path.to_path_buf())
+    }
+}
+
+struct RingSink(Arc<Mutex<AudioRing>>);
+
+impl FrameSink for RingSink {
+    fn begin(&mut self, sample_rate: u32, start: Instant) -> Result<(), String> {
+        if let Ok(mut r) = self.0.lock() {
+            r.reset(sample_rate, start);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, pcm: &[u8], total: &mut u64, _writing: &mut bool, _problem: &mut Option<String>) {
+        if let Ok(mut r) = self.0.lock() {
+            r.push(pcm);
+        }
+        *total += pcm.len() as u64 / 4;
+    }
+
+    fn lost(&mut self, at: f64) {
+        if let Ok(mut r) = self.0.lock() {
+            r.problem = Some(format!(
+                "the audio device was unplugged or switched {} into replay; after that it's silent",
+                crate::util::format_time(at)
+            ));
+        }
+    }
+
+    fn finish(&mut self, _sample_rate: u32, _total: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Captures one audio source into an [`AudioRing`] until stopped (Instant Replay).
+pub struct AudioRingCapture {
+    stop: Arc<AtomicBool>,
+    ring: Arc<Mutex<AudioRing>>,
+    handle: Option<JoinHandle<Result<CaptureResult, String>>>,
+}
+
+impl AudioRingCapture {
+    pub fn start(source: AudioSource, device_id: Option<String>, keep_secs: u32) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        let ring = Arc::new(Mutex::new(AudioRing::new(keep_secs)));
+        let (stop_c, level_c, ring_c) = (stop.clone(), level, ring.clone());
+        let handle = thread::Builder::new()
+            .name(format!("replay-{source:?}"))
+            .spawn(move || {
+                let mut sink = RingSink(ring_c);
+                run_capture(source, device_id, &mut sink, stop_c, level_c, Instant::now())
+            })
+            .map_err(|e| format!("Failed to spawn audio thread: {e}"))?;
+        Ok(Self { stop, ring, handle: Some(handle) })
+    }
+
+    pub fn ring(&self) -> Arc<Mutex<AudioRing>> {
+        self.ring.clone()
+    }
+
+}
+
+impl Drop for AudioRingCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn run_capture(
     source: AudioSource,
     device_id: Option<String>,
-    out_path: &Path,
+    sink: &mut dyn FrameSink,
     stop: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
     reference: Instant,
@@ -187,7 +393,7 @@ fn run_capture(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let res = run_capture_inner(source, device_id.as_deref(), out_path, &stop, &level, reference);
+    let res = run_capture_inner(source, device_id.as_deref(), sink, &stop, &level, reference);
     unsafe {
         CoUninitialize();
     }
@@ -198,7 +404,7 @@ fn run_capture(
 fn run_capture_inner(
     source: AudioSource,
     device_id: Option<&str>,
-    out_path: &Path,
+    sink: &mut dyn FrameSink,
     stop: &Arc<AtomicBool>,
     level: &Arc<AtomicU32>,
     reference: Instant,
@@ -270,14 +476,7 @@ fn run_capture_inner(
             .GetService()
             .map_err(|e| format!("GetService IAudioCaptureClient: {e}"))?;
 
-        // Output format: 16-bit PCM, stereo (2 channels), device sample_rate
-        let out_channels: u16 = 2;
-        let out_bits: u16 = 16;
-        let file = File::create(out_path).map_err(|e| format!("Create WAV: {e}"))?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        write_wav_header(&mut writer, sample_rate, out_channels, out_bits, 0)
-            .map_err(|e| format!("Write WAV header: {e}"))?;
-
+        // Output format: 16-bit PCM, stereo, device sample_rate.
         client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
         // After the device goes away (unplugged, default device switched) WASAPI only returns
         // AUDCLNT_E_DEVICE_INVALIDATED. Keep padding silence so the WAV stays in step with the
@@ -288,6 +487,11 @@ fn run_capture_inner(
 
         let start_time = Instant::now();
         let start_offset = start_time.saturating_duration_since(reference).as_secs_f64();
+        if let Err(e) = sink.begin(sample_rate, start_time) {
+            let _ = client.Stop();
+            return Err(e);
+        }
+        let mut lost_reported = false;
         let mut total_frames_written: u64 = 0;
         let mut pcm_buf: Vec<u8> = Vec::with_capacity(16384);
 
@@ -382,7 +586,7 @@ fn run_capture_inner(
                 let _ = capture.ReleaseBuffer(num_frames);
 
                 if !pcm_buf.is_empty() && writing {
-                    write_frames(&mut writer, &pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
+                    sink.push(&pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
                 }
 
                 // Smooth level meter update
@@ -399,10 +603,15 @@ fn run_capture_inner(
                     let missing = (expected - total_frames_written).min(sample_rate as u64 / 20);
                     pcm_buf.clear();
                     pcm_buf.resize(missing as usize * 4, 0);
-                    write_frames(&mut writer, &pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
+                    sink.push(&pcm_buf, &mut total_frames_written, &mut writing, &mut problem);
                 }
                 let prev = f32::from_bits(level.load(Ordering::Relaxed));
                 level.store((prev * 0.85).to_bits(), Ordering::Relaxed);
+            }
+
+            if device_lost && !lost_reported {
+                lost_reported = true;
+                sink.lost(total_frames_written as f64 / sample_rate.max(1) as f64);
             }
 
             // Always yield between polls. The WASAPI buffer holds 100 ms, so 8 ms is safe; without
@@ -419,12 +628,7 @@ fn run_capture_inner(
             ));
         }
         let data_bytes = total_frames_written * 4;
-        writer.flush().map_err(|e| format!("Flush WAV: {e}"))?;
-        let mut inner = writer.into_inner().map_err(|e| format!("Into inner WAV: {e}"))?;
-        inner.seek(SeekFrom::Start(0)).map_err(|e| format!("Seek WAV: {e}"))?;
-        write_wav_header(&mut inner, sample_rate, out_channels, out_bits, data_bytes.min(WAV_MAX_DATA_BYTES) as u32)
-            .map_err(|e| format!("Finalize WAV header: {e}"))?;
-        let _ = inner.flush();
+        sink.finish(sample_rate, total_frames_written)?;
         Ok(CaptureResult {
             bytes: data_bytes,
             start_offset,
@@ -513,6 +717,31 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 1036);
         assert_eq!(u32::from_le_bytes(out[28..32].try_into().unwrap()), 192_000);
         assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 1000);
+    }
+
+    #[test]
+    fn ring_keeps_the_newest_seconds_and_finds_moments() {
+        let start = Instant::now();
+        let mut r = AudioRing::new(2);
+        r.reset(100, start); // 100 frames per second keeps the numbers small
+        // 3 s of frames numbered 0..300 (frame k = value k in its left sample).
+        for k in 0..300u16 {
+            let mut f = [0u8; 4];
+            f[..2].copy_from_slice(&k.to_le_bytes());
+            r.push(&f);
+        }
+        assert_eq!(r.buf.len(), 200 * 4, "only the last 2 s are kept");
+        // From 1.5 s: frame 150, exactly where asked.
+        let pcm = r.slice(start + Duration::from_millis(1500), 0.5).unwrap();
+        assert_eq!(u16::from_le_bytes([pcm[0], pcm[1]]), 150);
+        assert_eq!(pcm.len() / 4, 60); // 0.5 s + 0.1 s extra
+        // From 0.5 s: already dropped. 0.5 s of silence, then frame 100 lands at 0.5 s.
+        let pcm = r.slice(start + Duration::from_millis(500), 1.0).unwrap();
+        assert!(pcm[..50 * 4].iter().all(|&b| b == 0));
+        assert_eq!(u16::from_le_bytes([pcm[200], pcm[201]]), 100);
+        assert_eq!(pcm.len() / 4, 110);
+        // Past the end: nothing.
+        assert!(r.slice(start + Duration::from_secs(5), 1.0).is_none());
     }
 
     #[test]

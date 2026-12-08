@@ -217,6 +217,101 @@ fn capture_filter(plan: CapturePlan, spec: &CaptureSpec, fps: u32, w: i32, h: i3
     }
 }
 
+/// Live progress on stdout: lets [`watch_progress`] find when the first frame happened.
+pub const PROGRESS_ARGS: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "0.2"];
+
+/// The FFmpeg screen-capture command for `plan` and `spec`, up to the output options (the
+/// caller adds the muxer, `PROGRESS_ARGS` and the file). Also returns the capture size.
+pub fn capture_command(ffmpeg: &Path, plan: CapturePlan, spec: &CaptureSpec, settings: &Settings) -> (Command, i32, i32) {
+    let fps = settings.fps;
+    let encoder = plan.encoder;
+    let monitor = &spec.monitor;
+    let (src_w, src_h) = spec.size();
+    let (cap_w, cap_h, scaled) = capture_size(src_w, src_h, settings.resolution.max_height());
+    let filter = capture_filter(plan, spec, fps, cap_w, cap_h, scaled);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
+    // Screens on a second GPU need ddagrab pointed at that GPU. Only pass it when needed:
+    // on adapter 0 (ffmpeg's default anyway) the explicit device made NVENC fail with
+    // "no encode device" on this Intel + NVIDIA laptop, because NVENC then tried to use
+    // the Intel D3D11 device.
+    if monitor.adapter_idx != 0 {
+        cmd.args([
+            "-init_hw_device",
+            &format!("d3d11va=sr:{}", monitor.adapter_idx),
+            "-filter_hw_device",
+            "sr",
+        ]);
+    }
+    cmd.args(["-filter_complex", &filter, "-c:v", encoder.ffmpeg_name()])
+        .args(encoder.quality_args(settings.quality))
+        // One keyframe a second: trim previews seek fast and replay segments cut cleanly.
+        .args(["-g", &fps.to_string()]);
+    if !plan.zero_copy {
+        // The GPU path already hands the encoder NV12 frames; forcing a pixel format there
+        // would insert a CPU conversion.
+        cmd.args(["-pix_fmt", "yuv420p"]);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    (cmd, cap_w, cap_h)
+}
+
+/// Drain stderr on a thread. Left unread, the pipe fills up if FFmpeg keeps logging errors
+/// and FFmpeg then blocks, freezing the recording. Keeps the first few KB (the root cause
+/// is usually the first error) to show on failure.
+pub fn drain_stderr(child: &mut Child) -> Arc<Mutex<String>> {
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(mut err) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut t) = tail.lock() {
+                    if t.len() < 4096 {
+                        t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+            }
+        });
+    }
+    stderr_tail
+}
+
+/// Seconds from `started_at` to the video's first frame, from FFmpeg's progress reports.
+/// Each report says "video written up to T" at wall time W, so the first frame was at most
+/// W - T after Start (encoder latency only makes it look later). The smallest W - T seen is
+/// the best estimate. This is immune to how long FFmpeg takes to react to 'q' at the end,
+/// which skewed a length-based estimate by ~0.4 s in testing.
+pub fn watch_progress(child: &mut Child, started_at: Instant) -> Arc<Mutex<Option<f64>>> {
+    let video_start = Arc::new(Mutex::new(None::<f64>));
+    if let Some(out) = child.stdout.take() {
+        let vs = video_start.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let Some(v) = line.strip_prefix("out_time_us=") else {
+                    continue;
+                };
+                let Ok(us) = v.trim().parse::<f64>() else {
+                    continue;
+                };
+                if us <= 0.0 {
+                    continue;
+                }
+                let est = started_at.elapsed().as_secs_f64() - us / 1_000_000.0;
+                if let Ok(mut g) = vs.lock() {
+                    *g = Some(g.map_or(est, |cur: f64| cur.min(est)));
+                }
+            }
+        });
+    }
+    video_start
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordedClip {
     pub video_path: PathBuf,
@@ -294,109 +389,16 @@ impl ActiveRecording {
         let mic_path = dir.join(format!("mic_{stamp}.wav"));
 
         let fps = settings.fps;
-        let encoder = plan.encoder;
-        let monitor = &spec.monitor;
-        let (src_w, src_h) = spec.size();
-        let (cap_w, cap_h, scaled) = capture_size(src_w, src_h, settings.resolution.max_height());
-        let filter = capture_filter(plan, spec, fps, cap_w, cap_h, scaled);
-        let mut cmd = Command::new(ffmpeg);
-        cmd.creation_flags(CREATE_NO_WINDOW)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-filter_threads", "4"]);
-        // Screens on a second GPU need ddagrab pointed at that GPU. Only pass it when needed:
-        // on adapter 0 (ffmpeg's default anyway) the explicit device made NVENC fail with
-        // "no encode device" on this Intel + NVIDIA laptop, because NVENC then tried to use
-        // the Intel D3D11 device.
-        if monitor.adapter_idx != 0 {
-            cmd.args([
-                "-init_hw_device",
-                &format!("d3d11va=sr:{}", monitor.adapter_idx),
-                "-filter_hw_device",
-                "sr",
-            ]);
-        }
-        cmd.args([
-                "-filter_complex",
-                &filter,
-                "-c:v",
-                encoder.ffmpeg_name(),
-            ])
-            .args(encoder.quality_args(settings.quality))
-            .args(["-g", &fps.to_string()]);
-        if !plan.zero_copy {
-            // The GPU path already hands the encoder NV12 frames; forcing a pixel format there
-            // would insert a CPU conversion.
-            cmd.args(["-pix_fmt", "yuv420p"]);
-        }
-        cmd.args([
-                "-f",
-                "matroska",
-                // Live progress (written video time) on stdout, used to find when the video's
-                // first frame happened in wall-clock time. See `video_start` below.
-                "-progress",
-                "pipe:1",
-                "-stats_period",
-                "0.2",
-            ])
-            .arg(&video_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
+        let (mut cmd, cap_w, cap_h) = capture_command(ffmpeg, plan, spec, settings);
+        cmd.args(["-f", "matroska"]).args(PROGRESS_ARGS).arg(&video_path);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start FFmpeg: {e}"))?;
         crate::util::kill_with_app(&child);
-
         let started_at = Instant::now();
-
-        // Drain stderr on a thread. Left unread, the pipe fills up if FFmpeg keeps logging errors
-        // and FFmpeg then blocks, freezing the recording. Keep the first few KB (the root cause
-        // is usually the first error) to show on failure.
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        if let Some(mut err) = child.stderr.take() {
-            let tail = stderr_tail.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = err.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Ok(mut t) = tail.lock() {
-                        if t.len() < 4096 {
-                            t.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        }
-                    }
-                }
-            });
-        }
-
-        // Each progress report says "video written up to T" at wall time W, so the video's first
-        // frame was at most W - T after Start (encoder latency only makes it look later).
-        // The smallest W - T seen is the best estimate of that start delay. This is immune to
-        // how long FFmpeg takes to react to 'q' at the end, which skewed a length-based estimate
-        // by ~0.4 s in testing.
-        let video_start = Arc::new(Mutex::new(None::<f64>));
-        if let Some(out) = child.stdout.take() {
-            let vs = video_start.clone();
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                    let Some(v) = line.strip_prefix("out_time_us=") else {
-                        continue;
-                    };
-                    let Ok(us) = v.trim().parse::<f64>() else {
-                        continue;
-                    };
-                    if us <= 0.0 {
-                        continue;
-                    }
-                    let est = started_at.elapsed().as_secs_f64() - us / 1_000_000.0;
-                    if let Ok(mut g) = vs.lock() {
-                        *g = Some(g.map_or(est, |cur: f64| cur.min(est)));
-                    }
-                }
-            });
-        }
+        let stderr_tail = drain_stderr(&mut child);
+        let video_start = watch_progress(&mut child, started_at);
+        let monitor = &spec.monitor;
 
         let sys_audio = if settings.capture_system_audio {
             AudioCapture::start(AudioSource::SystemLoopback, settings.sys_audio_device_id.clone(), sys_path, started_at).ok()
@@ -585,7 +587,7 @@ impl ActiveRecording {
     }
 }
 
-fn ffmpeg_error(stderr_tail: &Mutex<String>, prefix: &str) -> String {
+pub fn ffmpeg_error(stderr_tail: &Mutex<String>, prefix: &str) -> String {
     let tail = stderr_tail.lock().map(|t| t.clone()).unwrap_or_default();
     match first_meaningful_line(&tail) {
         Some(line) => match friendly_capture_error(&line) {
@@ -609,7 +611,7 @@ pub fn friendly_capture_error(line: &str) -> Option<&'static str> {
 }
 
 /// Read a media file's duration from `ffmpeg -i` (works without ffprobe).
-fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
+pub fn probe_duration(ffmpeg: &Path, file: &Path) -> Option<f64> {
     let out = Command::new(ffmpeg)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-hide_banner", "-i"])

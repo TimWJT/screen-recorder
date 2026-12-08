@@ -2,7 +2,7 @@
 
 > **Audience:** Implementation blueprint for Claude (or any engineer) to review and implement in 5 independent phases.
 > **Baseline:** `master` @ `1f34e88` (plus QSV Direct zero-copy in `recorder.rs`).
-> **Status (2026-12-08):** Phases 1–4 built (see §2.4, §3.4, §4.5, §5.4). Phase 5 not started. Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
+> **Status (2026-12-08):** All five phases built (see §2.4, §3.4, §4.5, §5.4, §6.8). Reviewed by Claude (`architecture-v2-review.md`, all points applied) and edited by Gemini. The §6.7 spike changed §6.2/§6.4 (CSV list + `-reset_timestamps 1`); Gemini hasn't reviewed that change. Tim chose to keep this version as is without another Gemini round.
 > **Next:** build Phase 1 → 4 in order. Run the §6.7 clap test (check 3) as soon as the Phase 5 `AudioRing` exists, before building the rest of Replay.
 >
 > **Constraints:** Pure native Rust + Win32 + Direct2D + DirectWrite (`windows = "0.62"`), **no new external crates** (offline-cached `windows 0.62`, `serde`, `serde_json`, `chrono` only), release binary kept tiny (< ~700 KB), 0 clippy warnings (`cargo clippy --release -- -D warnings`).
@@ -365,7 +365,7 @@ Goal: Instant visual feedback when trimming In/Out handles, with zero UI jank an
 - `src/preview.rs`: `PreviewEngine` = one worker thread + one-slot mailbox (newest request replaces an unstarted one; identical repeats skipped). `Drag` adds `-skip_frame nokey`; mouse-up and hover ask for `Exact`. Raw BGRA read to EOF; a short read is dropped. No `-hwaccel` (≈0.3 s per frame incl. process start on a 1728×1080 clip either way). `kill_with_app` on each child.
 - Renderer keeps the last frame + a lazily made `ID2D1Bitmap` (dropped when the render target is recreated); frames for another clip's file are ignored. New Recording clears it.
 - Verified: dragging In across the bar showed the pop-up with the keyframe, release switched to the exact frame, at most one FFmpeg ran, none left afterwards. Not tested: DPI change while in Review, real mouse hover.
-- Known small gap: if New Recording is clicked within ~0.3 s of a preview request, FFmpeg may still hold the raw file and its delete can fail (leaves one temp file).
+- Fixed with Phase 5 (from an outside audit): `PreviewEngine::reset` now kills a running FFmpeg (a generation count stops one that was just starting), and New Recording / exit reset it before deleting the clip, so no temp file is left. Letting go of a drag off the handle now hides the pop-up, as does losing mouse capture. Frames carry a tag (which handle asked) so the In frame never shows under the Out handle while the new one decodes.
 
 ---
 
@@ -474,9 +474,18 @@ Throwaway Python script driving FFmpeg 9.0 (winget Gyan build), `output_idx=0`, 
 |---|---|
 | 1. List line appears when the segment closes, not at exit; `-progress pipe:1` works alongside | ✅ Line appears in the same 10 ms poll as the next segment file (0 ms, occasionally −11 ms = poll jitter). `out_time_us` arrives normally; video start delay x264 0.18 s, QSV 0.61–0.94 s. |
 | 2. Concat of copied segments gives a clean clip from PTS 0 | ❌ with continuous PTS (no `-reset_timestamps`): 5 × 1 s segments → 87 s file with ~20 s gaps, on both encoders; `-output_ts_offset` changed nothing. ✅ with `-reset_timestamps 1` + `segment_list_type csv`: 300 frames, 0 → 4.98 s, no gaps; CSV carries the continuous start/end times. §6.2/§6.4 updated to this. |
-| 3. Clap test (audio ring vs video within ~40 ms) | ⏳ Not run — needs the Rust `AudioRing` (§6.3). Do it as the first test once the ring exists; it's the remaining risk in Phase 5. |
+| 3. Clap test (audio ring vs video within ~40 ms) | ✅ Run 2026-12-08 with a white full-screen flash + a sound started together: Replay clip video 108 ms behind audio, a manual recording of the same test 82 ms. The ~80 ms is the test itself (window paint + capture delay), so Replay matches manual recordings within ~25 ms. |
 
 Other notes: segments start exactly on 1 s boundaries (`-g {fps}` keyframes are honoured by QSV and x264); QSV stream PTS starts at 0.033 (first frame), x264 at 0.000 — the CSV times handle both.
+
+### 6.8 As built (2026-12-08)
+- `src/replay.rs` `ReplayBuffer`: FFmpeg from the shared `recorder::capture_command` writes 1 s Matroska segments (`-segment_wrap secs+6`, CSV list, `-reset_timestamps 1`) into `%TEMP%\screen-recorder-clipseplay\<stamp>\`; a thread polls `segments.csv` every 50 ms. Audio: one `AudioRingCapture` per source (`audio.rs`, generic `FrameSink` with `WavSink` / `RingSink`), ring = seconds + 15 s spare.
+- Save (worker thread): waits for the segment holding the press to close, copies the newest segments to a staging folder, concat-copies them to `raw_<stamp>.mkv`, snapshots each audio ring to a WAV (silence-padded at the front, so offset 0), and opens Review with trim = the last N s before the press. Clip title = foreground window at the press (none if it was the recorder).
+- `main.rs`: `arm_replay` / `disarm_replay` / `save_replay` / `poll_replay` (early FFmpeg failure tries the next capture plan) / `settle` (opens a waiting replay once Ready, re-arms after a manual recording, restarts Replay when capture settings change). Saved replays that arrive while busy queue in `pending_replays`. Starting a manual recording pauses Replay; toggling Replay during a recording only sets it to come back afterwards. Closing the window while Replay is on hides to tray. `WM_DISPLAYCHANGE` restarts it. Start-up and exit wipe `replay/`.
+- UI: 4th Smart Workflow row "Instant Replay (F10 saves last N s)"; Settings "HOTKEYS" card has a second row "Save replay" + a length button (15/30/60/90 s). The two hotkeys can't be the same; Save Replay is registered only while Replay is on. Tray menu: "Instant Replay" (checked) and "Save replay (F10)" (grayed when off).
+- Verified live (QSV Direct, 15 s): arming, F10 → Review with 15.0 s trim and the foreground window's title, Full Quality export 15.0 s video + audio, the sync test (§6.7 row 3), a manual F9 recording pausing and re-arming Replay, turning it off kills FFmpeg and empties the buffer, clean exit leaves nothing in temp.
+- Not tested: a 2-minute RAM/segment-count soak, saving while hidden in the tray (toast), a saved replay queued while Review is busy, early-failure fallback, display change while armed.
+- Binary is 726 KB, a little over the ~700 KB target (was ~660 KB before Phase 5).
 
 ---
 
