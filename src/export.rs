@@ -534,4 +534,200 @@ mod long_export_tests {
             assert!(r.file_size <= preset.hard_limit_bytes().unwrap());
         }
     }
+
+    /// Real WASAPI mic + system loopback capture and mix audit (opt-in: uses live audio devices).
+    /// Run: `cargo test --release real_mic_and_system_mix_audit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_mic_and_system_mix_audit() {
+        use crate::audio::{AudioCapture, AudioSource};
+        use std::time::{Duration, Instant};
+
+        let ffmpeg = crate::util::find_ffmpeg().expect("ffmpeg");
+        let dir = std::env::temp_dir().join("sr-real-mic-audit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sys_path = dir.join("sys.wav");
+        let mic_path = dir.join("mic.wav");
+        let video_path = dir.join("video.mkv");
+
+        let ref_t = Instant::now();
+        let sys = AudioCapture::start(AudioSource::SystemLoopback, None, sys_path.clone(), ref_t)
+            .expect("start system loopback");
+        let mic = AudioCapture::start(AudioSource::Microphone, None, mic_path.clone(), ref_t)
+            .expect("start microphone");
+
+        // Play two real sounds through the speakers during a 5 s capture so both loopback
+        // (digital) and mic (real acoustic capture) receive live signal.
+        let play_handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(900));
+            let _ = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "(New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Windows Notify System Generic.wav').PlaySync(); Start-Sleep -Milliseconds 900; $sp = New-Object Media.SoundPlayer 'C:\\Windows\\Media\\Ring01.wav'; $sp.Play(); Start-Sleep -Milliseconds 1600; $sp.Stop()",
+                ])
+                .status();
+        });
+
+        let mut max_sys_lvl: f32 = 0.0;
+        let mut max_mic_lvl: f32 = 0.0;
+        let mut nonzero_mic_ticks = 0u32;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            let sl = sys.level();
+            let ml = mic.level();
+            max_sys_lvl = max_sys_lvl.max(sl);
+            max_mic_lvl = max_mic_lvl.max(ml);
+            if ml > 0.0005 {
+                nonzero_mic_ticks += 1;
+            }
+        }
+        let _ = play_handle.join();
+
+        let wall_secs = ref_t.elapsed().as_secs_f64();
+        let sys_stop = sys.stop();
+        let mic_stop = mic.stop();
+
+        println!("=== CAPTURE SUMMARY (wall={wall_secs:.3}s) ===");
+        println!("Live meter peaks: sys={max_sys_lvl:.4}, mic={max_mic_lvl:.4} (mic active ticks={nonzero_mic_ticks}/50)");
+        println!("sys problem: {:?}", sys_stop.problem);
+        println!("mic problem: {:?}", mic_stop.problem);
+
+        let (sys_file, sys_off) = sys_stop.file.expect("sys wav captured");
+        let (mic_file, mic_off) = mic_stop.file.expect("mic wav captured");
+        println!("sys start_offset={sys_off:.4}s, mic start_offset={mic_off:.4}s");
+
+        // Generate a matching 5 s H.264 video so we can run the real export::run_export pipeline.
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size=1280x720:rate=60:duration={wall_secs:.3}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video_path)
+            .status()
+            .expect("ffmpeg test video");
+        assert!(status.success(), "test video generation failed");
+
+        let analyze = |label: &str, path: &Path| {
+            println!("\n--- {label}: {} ---", path.display());
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,sample_rate,channels,duration,bit_rate",
+                    "-of",
+                    "default=nw=1",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            print!("{}", String::from_utf8_lossy(&probe.stdout));
+
+            let stats = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-i"])
+                .arg(path)
+                .args(["-af", "volumedetect,astats=metadata=0:reset=0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&stats.stderr);
+            for line in err.lines() {
+                if line.contains("mean_volume")
+                    || line.contains("max_volume")
+                    || line.contains("Channel:")
+                    || line.contains("DC offset")
+                    || line.contains("Peak level")
+                    || line.contains("RMS level")
+                    || line.contains("Flat factor")
+                    || line.contains("Peak count")
+                    || line.contains("Number of samples")
+                {
+                    println!("  {line}");
+                }
+            }
+        };
+
+        analyze("RAW SYSTEM WAV", &sys_file);
+        analyze("RAW MIC WAV", &mic_file);
+
+        let out_dir = dir.join("out");
+        let base_clip = RecordedClip {
+            video_path: video_path.clone(),
+            sys_audio_path: Some(sys_file.clone()),
+            mic_audio_path: Some(mic_file.clone()),
+            // Synthetic testsrc2 starts at t=0; align mic relative to sys rather than skipping ahead.
+            sys_audio_offset: 0.0,
+            mic_audio_offset: (sys_off - mic_off).max(0.0),
+            duration: wall_secs,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            focus: FocusSummary {
+                started_in_recorder: false,
+                left_recorder_at: None,
+                returned_to_recorder_at: None,
+                target_title: Some("Mic Audit".into()),
+                currently_in_target: false,
+            },
+            trim_start: 0.0,
+            trim_end: wall_secs,
+            auto_trimmed: false,
+        };
+
+        let fq = run_export(
+            &ffmpeg,
+            VideoEncoder::Nvenc,
+            &base_clip,
+            &out_dir,
+            ExportPreset::FullQuality,
+            &ExportSignals::default(),
+        )
+        .expect("FullQuality sys+mic export");
+        analyze("EXPORT FULL QUALITY (SYS + MIC)", &fq.output_path);
+
+        let disc = run_export(
+            &ffmpeg,
+            VideoEncoder::Nvenc,
+            &base_clip,
+            &out_dir,
+            ExportPreset::DiscordFree,
+            &ExportSignals::default(),
+        )
+        .expect("DiscordFree sys+mic export");
+        analyze("EXPORT DISCORD FREE (SYS + MIC)", &disc.output_path);
+
+        let mut mic_only = base_clip;
+        mic_only.sys_audio_path = None;
+        let mic_exp = run_export(
+            &ffmpeg,
+            VideoEncoder::Nvenc,
+            &mic_only,
+            &out_dir,
+            ExportPreset::FullQuality,
+            &ExportSignals::default(),
+        )
+        .expect("FullQuality mic-only export");
+        analyze("EXPORT FULL QUALITY (MIC ONLY)", &mic_exp.output_path);
+
+        if std::env::var("SR_KEEP_AUDIT_DIR").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            println!("\nKept audit files in {}", dir.display());
+        }
+    }
 }

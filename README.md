@@ -20,7 +20,7 @@ It needs FFmpeg: run `winget install Gyan.FFmpeg` once in PowerShell (or put `ff
 Requires Rust (`cargo`) and `ffmpeg.exe` on `PATH` (or next to `screen-recorder.exe`).
 
 ## Release
-`powershell -File toolselease.ps1 1.0.1` sets the version, tests, tags and pushes. GitHub builds a draft release; publish it with `gh release edit v1.0.1 --draft=false`.
+`powershell -File tools\release.ps1 1.0.1` sets the version, tests, tags and pushes. GitHub builds a draft release; publish it with `gh release edit v1.0.1 --draft=false`.
 
 ```powershell
 cargo build --release
