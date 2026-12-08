@@ -69,7 +69,35 @@ Filename: "{app}\screen-recorder.exe"; Parameters: "--quit"; Flags: runhidden wa
 Type: filesandordirs; Name: "{userappdata}\ScreenRecorder"
 
 [Code]
+const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1';
+
 function IsUpgrade: Boolean;
 begin
-  Result := RegValueExists(HKCU, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1'), 'UninstallString');
+  Result := RegValueExists(HKCU, ExpandConstant(UninstallKey), 'UninstallString');
+end;
+
+{ Ask a running copy to close before the AppMutex check, so (un)installing over a copy sitting in
+  the tray doesn't stop with "Screen Recorder is running" (a silent uninstall just gave up). }
+procedure StopRunningApp(const Exe: String);
+var
+  Code: Integer;
+begin
+  if FileExists(Exe) then
+    Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+function InitializeSetup: Boolean;
+var
+  Dir: String;
+begin
+  if RegQueryStringValue(HKCU, ExpandConstant(UninstallKey), 'InstallLocation', Dir) then
+    StopRunningApp(AddBackslash(RemoveQuotes(Dir)) + 'screen-recorder.exe');
+  Result := True;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  StopRunningApp(ExpandConstant('{app}\screen-recorder.exe'));
+  Result := True;
 end;
