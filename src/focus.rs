@@ -167,6 +167,15 @@ impl FocusTracker {
     }
 }
 
+impl Drop for FocusTracker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn get_window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };

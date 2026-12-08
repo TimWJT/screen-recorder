@@ -89,9 +89,9 @@ pub fn temp_dir() -> PathBuf {
 
 /// Format seconds as `MM:SS.d` (e.g. `01:23.4`).
 pub fn format_time(secs: f64) -> String {
-    let s = secs.max(0.0);
-    let mins = (s / 60.0).floor() as u64;
-    let rem = s - (mins as f64) * 60.0;
+    let tenths = (secs.max(0.0) * 10.0).round() as u64;
+    let mins = tenths / 600;
+    let rem = (tenths % 600) as f64 / 10.0;
     format!("{:02}:{:04.1}", mins, rem)
 }
 
@@ -199,6 +199,7 @@ mod tests {
     #[test]
     fn formats_time_and_bytes() {
         assert_eq!(format_time(83.44), "01:23.4");
+        assert_eq!(format_time(59.96), "01:00.0");
         assert_eq!(format_time(-1.0), "00:00.0");
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(8 * 1024 * 1024 + 400_000), "8.4 MB");

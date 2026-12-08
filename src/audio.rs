@@ -162,7 +162,7 @@ impl AudioCapture {
         let outcome = match self.handle.take().map(|h| h.join()) {
             Some(Ok(Ok(res))) if res.bytes > 0 => {
                 return AudioStop {
-                    file: Some((self.path, res.start_offset)),
+                    file: Some((std::mem::take(&mut self.path), res.start_offset)),
                     problem: res.problem,
                 };
             }
@@ -180,10 +180,21 @@ impl AudioCapture {
     }
 }
 
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Where captured 16-bit stereo frames go: a WAV file (recordings) or a memory ring (replay).
 trait FrameSink {
     fn begin(&mut self, sample_rate: u32, start: Instant) -> Result<(), String>;
     fn push(&mut self, pcm: &[u8], total: &mut u64, writing: &mut bool, problem: &mut Option<String>);
+    /// Non-fatal setup warning (e.g. chosen device unplugged, using default).
+    fn note_problem(&mut self, _msg: &str) {}
     /// The device went away partway; `at` = seconds of audio before that.
     fn lost(&mut self, _at: f64) {}
     fn finish(&mut self, sample_rate: u32, total: u64) -> Result<(), String>;
@@ -283,12 +294,13 @@ impl AudioRing {
         let held = (self.buf.len() / 4) as i64;
         let first = self.total_frames as i64 - held;
         let begin = want.max(first);
-        if begin >= self.total_frames as i64 {
-            return None;
-        }
         // A little extra at the end: export trims to the video anyway.
         let end = (want + (secs * rate).ceil() as i64 + self.sample_rate as i64 / 10).min(self.total_frames as i64);
-        let gap = ((begin - want) as usize).min(self.sample_rate as usize * 600);
+        if begin >= self.total_frames as i64 || end <= want {
+            return None;
+        }
+        let gap = (begin - want).min(end - want).max(0) as usize;
+        let gap = gap.min(self.sample_rate as usize * 600);
         let from_byte = ((begin - first) * 4) as usize;
         let to_byte = ((end.max(begin) - first) * 4) as usize;
         let mut pcm = vec![0u8; gap * 4];
@@ -330,6 +342,12 @@ impl FrameSink for RingSink {
         *total += pcm.len() as u64 / 4;
     }
 
+    fn note_problem(&mut self, msg: &str) {
+        if let Ok(mut r) = self.0.lock() {
+            r.problem = Some(msg.to_string());
+        }
+    }
+
     fn lost(&mut self, at: f64) {
         if let Ok(mut r) = self.0.lock() {
             r.problem = Some(format!(
@@ -360,8 +378,16 @@ impl AudioRingCapture {
         let handle = thread::Builder::new()
             .name(format!("replay-{source:?}"))
             .spawn(move || {
-                let mut sink = RingSink(ring_c);
-                run_capture(source, device_id, &mut sink, stop_c, level_c, Instant::now())
+                let mut sink = RingSink(ring_c.clone());
+                let res = run_capture(source, device_id, &mut sink, stop_c, level_c, Instant::now());
+                if let Err(ref e) = res {
+                    if let Ok(mut r) = ring_c.lock() {
+                        if r.problem.is_none() {
+                            r.problem = Some(e.clone());
+                        }
+                    }
+                }
+                res
             })
             .map_err(|e| format!("Failed to spawn audio thread: {e}"))?;
         Ok(Self { stop, ring, handle: Some(handle) })
@@ -390,12 +416,12 @@ fn run_capture(
     level: Arc<AtomicU32>,
     reference: Instant,
 ) -> Result<CaptureResult, String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let res = run_capture_inner(source, device_id.as_deref(), sink, &stop, &level, reference);
-    unsafe {
-        CoUninitialize();
+    if com_ok {
+        unsafe {
+            CoUninitialize();
+        }
     }
     level.store(0f32.to_bits(), Ordering::Relaxed);
     res
@@ -490,6 +516,9 @@ fn run_capture_inner(
         if let Err(e) = sink.begin(sample_rate, start_time) {
             let _ = client.Stop();
             return Err(e);
+        }
+        if let Some(ref p) = problem {
+            sink.note_problem(p);
         }
         let mut lost_reported = false;
         let mut total_frames_written: u64 = 0;
@@ -742,6 +771,10 @@ mod tests {
         assert_eq!(pcm.len() / 4, 110);
         // Past the end: nothing.
         assert!(r.slice(start + Duration::from_secs(5), 1.0).is_none());
+        // Entirely before the oldest kept frame: padded silence must not exceed the requested window.
+        let pcm = r.slice(start - Duration::from_secs(5), 1.0).unwrap();
+        assert_eq!(pcm.len() / 4, 110);
+        assert!(pcm.iter().all(|&b| b == 0));
     }
 
     #[test]

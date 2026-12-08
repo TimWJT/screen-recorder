@@ -1375,6 +1375,7 @@ impl Renderer {
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
                 *self.brush.borrow_mut() = None;
+                self.preview_bitmap = None;
             }
         }
 
