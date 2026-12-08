@@ -14,6 +14,7 @@ mod clipboard;
 mod export;
 mod focus;
 mod hotkeys;
+mod mic_use;
 mod monitors;
 mod overlay;
 mod preview;
@@ -722,8 +723,11 @@ fn sync_timer(app: &mut AppState) {
 }
 
 /// The capture plans for the selected monitor with what's known about the encoders.
+/// The mic counts as open if this app will record it or any other app (e.g. a Discord call)
+/// has it open: either one slows QSV Direct on Intel Smart Sound laptops.
 fn plans_for(app: &AppState, monitor: &MonitorInfo) -> Vec<CapturePlan> {
-    capture_plans(app.encoder.unwrap_or(VideoEncoder::X264), app.qsv_ok, monitor, app.settings.capture_mic)
+    let mic = app.settings.capture_mic || mic_use::mic_in_use();
+    capture_plans(app.encoder.unwrap_or(VideoEncoder::X264), app.qsv_ok, monitor, mic)
 }
 
 fn selected_monitor(app: &AppState) -> MonitorInfo {
@@ -968,9 +972,9 @@ fn pump(app: &mut AppState) -> bool {
             let next = app.record_fallbacks.remove(0);
             let rest = std::mem::take(&mut app.record_fallbacks);
             start_recording_with(app, next, rest);
-            if matches!(app.mode, AppMode::Recording(_)) {
+            if let AppMode::Recording(rec) = &app.mode {
                 app.status_banner = Some((
-                    format!("Switched to {} capture (the faster one failed here).", next.describe()),
+                    format!("Switched to {} capture (the faster one failed here).", rec.plan().describe()),
                     false,
                 ));
             }
@@ -1104,6 +1108,7 @@ unsafe extern "system" fn wnd_proc(
                     disarm_replay(app);
                     arm_replay(app);
                 }
+                sync_timer(app);
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
@@ -1243,6 +1248,7 @@ unsafe extern "system" fn wnd_proc(
                             app.dragging = DragHandle::TrimStart;
                             request_preview(app, PreviewKind::Exact);
                             SetCapture(hwnd);
+                            repaint = true;
                             return;
                         }
                     }
@@ -1251,6 +1257,7 @@ unsafe extern "system" fn wnd_proc(
                             app.dragging = DragHandle::TrimEnd;
                             request_preview(app, PreviewKind::Exact);
                             SetCapture(hwnd);
+                            repaint = true;
                             return;
                         }
                     }
@@ -1272,7 +1279,8 @@ unsafe extern "system" fn wnd_proc(
                             _ => None,
                         };
                         if let Some(kind) = pick {
-                            handle_action(app, action);
+                            // Don't switch mode yet: run_area_picker sets capture_mode on pick
+                            // and keeps the previous mode (and Instant Replay) intact on cancel.
                             pending_area = Some(kind);
                             return;
                         }
@@ -1445,6 +1453,9 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_APP_TRAY => {
+            if with_app(|app| app.picking).unwrap_or(false) {
+                return LRESULT(0);
+            }
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 NIN_SELECT | NIN_KEYSELECT => {
@@ -1864,9 +1875,6 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             app.hover_action = None;
             app.handle_hover = DragHandle::None;
             app.renderer.clear_preview();
-            if let Some(p) = app.preview.as_mut() {
-                p.reset();
-            }
         }
     }
     settle(app);
@@ -2078,6 +2086,7 @@ fn run_device_menu(hwnd: HWND, source: AudioSource, anchor: windows::Win32::Grap
             AudioSource::SystemLoopback => app.sys_devices = devices,
             AudioSource::Microphone => app.mic_devices = devices,
         }
+        settle(app);
     });
 }
 
@@ -2152,7 +2161,7 @@ fn start_recording_with(app: &mut AppState, plan: CapturePlan, mut fallbacks: Ve
 fn replay_config(app: &AppState) -> String {
     let s = &app.settings;
     format!(
-        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}",
+        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}",
         s.capture_mode,
         s.monitor_index,
         s.resolution,
@@ -2165,7 +2174,11 @@ fn replay_config(app: &AppState) -> String {
         s.last_region,
         s.replay_seconds,
         app.window_target.as_ref().map(|t| t.hwnd_raw),
-        app.monitors.len()
+        app.monitors.len(),
+        app.encoder,
+        app.qsv_ok,
+        // Another app opening the mic (a call starting) can change the best capture plan.
+        mic_use::mic_in_use()
     )
 }
 
