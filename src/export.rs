@@ -400,12 +400,13 @@ fn compute_size_limited_params(
         None
     };
 
+    // Drop frames before scaling, so only the kept frames are scaled.
     let mut filters: Vec<String> = Vec::new();
-    if src_height > target_h {
-        filters.push(format!("scale=-2:{target_h}:flags=lanczos"));
-    }
     if let Some(fps) = target_fps {
         filters.push(format!("fps={fps}"));
+    }
+    if src_height > target_h {
+        filters.push(format!("scale=-2:{target_h}:flags=lanczos"));
     }
     let vf = if filters.is_empty() {
         None
