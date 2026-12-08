@@ -66,7 +66,8 @@ impl VideoEncoder {
             (Self::Nvenc, QualityPreset::Balanced) => vec!["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
             (Self::Amf, QualityPreset::High) => vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "16", "-qp_p", "16"],
             (Self::Amf, QualityPreset::Balanced) => vec!["-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21"],
-            (Self::Qsv, QualityPreset::High) => vec!["-preset", "fast", "-global_quality", "16"],
+            // "faster", not "fast": at 3200x2000 "fast" dropped to ~54 fps vs ~58.
+            (Self::Qsv, QualityPreset::High) => vec!["-preset", "faster", "-global_quality", "16"],
             (Self::Qsv, QualityPreset::Balanced) => vec!["-preset", "veryfast", "-global_quality", "21"],
             (Self::MediaFoundation, QualityPreset::High) => vec!["-b:v", "22M"],
             (Self::MediaFoundation, QualityPreset::Balanced) => vec!["-b:v", "12M"],
@@ -160,10 +161,17 @@ impl CapturePlan {
 /// Recording attempts in order of preference. If FFmpeg fails in the first seconds of a
 /// recording, the app moves on to the next plan (covers GPU paths that probe fine but fail
 /// on a real screen, e.g. NVENC with a screen on a second GPU).
-pub fn capture_plans(best: VideoEncoder, qsv_ok: bool, monitor: &MonitorInfo) -> Vec<CapturePlan> {
+pub fn capture_plans(best: VideoEncoder, qsv_ok: bool, monitor: &MonitorInfo, mic: bool) -> Vec<CapturePlan> {
     let mut plans = Vec::new();
     let even = monitor.width % 2 == 0 && monitor.height % 2 == 0;
-    if qsv_ok && even && monitor.vendor_id == crate::monitors::VENDOR_INTEL {
+    let zero_copy = qsv_ok && even && monitor.vendor_id == crate::monitors::VENDOR_INTEL;
+    // While any app has the mic open, Intel Smart Sound mic processing halves QSV on this
+    // laptop (QSV Direct 3200x2000: ~57 -> ~25 fps; ffmpeg alone with the mic open did the
+    // same). NVENC isn't affected (~52 fps with the mic), so it goes first then.
+    if mic && zero_copy && best == VideoEncoder::Nvenc {
+        plans.push(CapturePlan { encoder: best, zero_copy: false });
+    }
+    if zero_copy {
         plans.push(CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true });
     }
     let mut add = |encoder| {
@@ -209,12 +217,30 @@ fn capture_filter(plan: CapturePlan, spec: &CaptureSpec, fps: u32, w: i32, h: i3
     );
     if plan.zero_copy {
         let size = if scaled { format!("w={w}:h={h}:") } else { String::new() };
-        format!("{grab},hwmap=derive_device=qsv,format=qsv,vpp_qsv={size}format=nv12")
-    } else if scaled {
-        format!("{grab},hwdownload,format=bgra,scale={w}:{h}:flags=bicubic,format=yuv420p")
-    } else {
-        format!("{grab},hwdownload,format=bgra,format=yuv420p")
+        // vpp_qsv converts with BT.709, limited range (checked against swscale), while the
+        // frames still carry ddagrab's "full-range RGB" tags: label the file with the truth.
+        return format!("{grab},hwmap=derive_device=qsv,format=qsv,vpp_qsv={size}format=nv12,{TAGS_709}");
     }
+    let scale = if scaled { format!(",scale={w}:{h}:flags=bicubic") } else { String::new() };
+    if takes_bgra(plan.encoder) {
+        // NVENC converts BGRA to YUV 4:2:0 on the GPU (BT.601, limited range: the same pixels
+        // as FFmpeg's CPU conversion). Skipping the CPU conversion took 3200x2000 from ~27-47
+        // to ~48-54 fps on the Intel + RTX 4050 laptop. ddagrab tags its frames as full-range
+        // RGB, which would end up in the file's colour info, so say what NVENC really writes.
+        format!("{grab},hwdownload,format=bgra{scale},{TAGS_601}")
+    } else {
+        // FFmpeg's CPU conversion is BT.601 too; untagged, players would guess BT.709 for HD.
+        format!("{grab},hwdownload,format=bgra{scale},format=yuv420p,{TAGS_601}")
+    }
+}
+
+/// Colour labels for what each conversion really produces (screen content is sRGB).
+const TAGS_601: &str = "setparams=colorspace=bt470bg:range=tv:color_primaries=bt709:color_trc=iec61966-2-1";
+const TAGS_709: &str = "setparams=colorspace=bt709:range=tv:color_primaries=bt709:color_trc=iec61966-2-1";
+
+/// Encoders fed BGRA straight from the capture (they convert to YUV themselves, on the GPU).
+fn takes_bgra(encoder: VideoEncoder) -> bool {
+    encoder == VideoEncoder::Nvenc
 }
 
 /// Live progress on stdout: lets [`watch_progress`] find when the first frame happened.
@@ -248,9 +274,9 @@ pub fn capture_command(ffmpeg: &Path, plan: CapturePlan, spec: &CaptureSpec, set
         .args(encoder.quality_args(settings.quality))
         // One keyframe a second: trim previews seek fast and replay segments cut cleanly.
         .args(["-g", &fps.to_string()]);
-    if !plan.zero_copy {
-        // The GPU path already hands the encoder NV12 frames; forcing a pixel format there
-        // would insert a CPU conversion.
+    if !plan.zero_copy && !takes_bgra(encoder) {
+        // The GPU paths already hand the encoder frames it converts itself; forcing a pixel
+        // format there would insert a CPU conversion.
         cmd.args(["-pix_fmt", "yuv420p"]);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -659,18 +685,26 @@ mod tests {
 
     #[test]
     fn intel_screen_with_qsv_tries_zero_copy_first() {
-        let plans = capture_plans(VideoEncoder::Nvenc, true, &screen(0x8086, 3200, 2000));
+        let plans = capture_plans(VideoEncoder::Nvenc, true, &screen(0x8086, 3200, 2000), false);
         assert_eq!(plans[0], CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true });
         assert_eq!(plans[1], CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false });
         assert_eq!(plans.last().unwrap().encoder, VideoEncoder::X264);
+        // With the mic on, NVENC goes first and QSV Direct stays as the fallback.
+        let mic = capture_plans(VideoEncoder::Nvenc, true, &screen(0x8086, 3200, 2000), true);
+        assert_eq!(mic[0], CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false });
+        assert_eq!(mic[1], CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true });
+        assert_eq!(mic.iter().filter(|p| p.encoder == VideoEncoder::Nvenc).count(), 1);
+        // Without NVENC the mic changes nothing.
+        let qsv = capture_plans(VideoEncoder::Qsv, true, &screen(0x8086, 3200, 2000), true);
+        assert!(qsv[0].zero_copy);
     }
 
     #[test]
     fn no_zero_copy_without_qsv_or_on_other_gpus() {
         for plans in [
-            capture_plans(VideoEncoder::Nvenc, false, &screen(0x8086, 1920, 1080)),
-            capture_plans(VideoEncoder::Nvenc, true, &screen(0x10DE, 1920, 1080)),
-            capture_plans(VideoEncoder::Qsv, true, &screen(0x8086, 1921, 1080)),
+            capture_plans(VideoEncoder::Nvenc, false, &screen(0x8086, 1920, 1080), false),
+            capture_plans(VideoEncoder::Nvenc, true, &screen(0x10DE, 1920, 1080), false),
+            capture_plans(VideoEncoder::Qsv, true, &screen(0x8086, 1921, 1080), false),
         ] {
             assert!(plans.iter().all(|p| !p.zero_copy), "{plans:?}");
         }
@@ -678,7 +712,7 @@ mod tests {
 
     #[test]
     fn plans_have_no_duplicates() {
-        let plans = capture_plans(VideoEncoder::X264, false, &screen(0, 1920, 1080));
+        let plans = capture_plans(VideoEncoder::X264, false, &screen(0, 1920, 1080), false);
         assert_eq!(plans, vec![CapturePlan { encoder: VideoEncoder::X264, zero_copy: false }]);
     }
 
@@ -690,11 +724,17 @@ mod tests {
         // A region smaller than the cap keeps its own size.
         assert_eq!(capture_size(900, 600, Some(1080)), (900, 600, false));
         let zc = CapturePlan { encoder: VideoEncoder::Qsv, zero_copy: true };
-        assert!(capture_filter(zc, &m, 60, 1728, 1080, true).ends_with("vpp_qsv=w=1728:h=1080:format=nv12"));
-        assert!(capture_filter(zc, &m, 60, 3200, 2000, false).ends_with("vpp_qsv=format=nv12"));
+        assert!(capture_filter(zc, &m, 60, 1728, 1080, true).ends_with(&format!("vpp_qsv=w=1728:h=1080:format=nv12,{TAGS_709}")));
+        assert!(capture_filter(zc, &m, 60, 3200, 2000, false).ends_with(&format!("vpp_qsv=format=nv12,{TAGS_709}")));
         let cpu = CapturePlan { encoder: VideoEncoder::Nvenc, zero_copy: false };
         assert!(capture_filter(cpu, &m, 60, 3200, 2000, false).contains("hwdownload"));
         assert!(!capture_filter(cpu, &m, 60, 3200, 2000, false).contains("offset_x"));
+        // NVENC gets BGRA (no CPU conversion), with honest colour tags; x264 gets yuv420p.
+        let nv = capture_filter(cpu, &m, 60, 1728, 1080, true);
+        assert!(nv.ends_with(&format!("format=bgra,scale=1728:1080:flags=bicubic,{TAGS_601}")), "{nv}");
+        assert!(!nv.contains("yuv420p"));
+        let x264 = CapturePlan { encoder: VideoEncoder::X264, zero_copy: false };
+        assert!(capture_filter(x264, &m, 60, 3200, 2000, false).ends_with(&format!("format=bgra,format=yuv420p,{TAGS_601}")));
     }
 
     #[test]
@@ -707,7 +747,7 @@ mod tests {
         let f = capture_filter(zc, &spec, 60, 900, 600, false);
         assert!(f.starts_with("ddagrab=output_idx=0:offset_x=101:offset_y=57:video_size=900x600:framerate=60"), "{f}");
         // Zero-copy stays available: the crop is even.
-        assert!(capture_plans(VideoEncoder::Nvenc, true, &spec.plan_monitor())[0].zero_copy);
+        assert!(capture_plans(VideoEncoder::Nvenc, true, &spec.plan_monitor(), false)[0].zero_copy);
     }
 
     #[test]

@@ -11,7 +11,7 @@ Settings `%APPDATA%\ScreenRecorder\settings.json`, exports `%USERPROFILE%\Videos
 1. Back up: copy settings.json if it exists; list existing exports.
 2. The window is excluded from capture by default (`hide_from_capture`), so screenshots show nothing. Write settings.json with `"hide_from_capture": false` before launch (all fields: monitor_index 0, fps 60, quality "High", capture_system_audio true, capture_mic false, auto_cut_alt_tab true, auto_copy_discord true, save_dir).
 3. `cargo build --release`, then `Start-Process target\release\screen-recorder.exe`.
-   - NVENC + Intel-owned screen currently fails ("OpenEncodeSessionEx failed: no encode device"). To test the rest, launch with `$env:CUDA_VISIBLE_DEVICES='-1'` in the same PowerShell so it picks QSV (header badge says "QSV GPU").
+   - Pick the encoder by writing `cached_encoder` ("h264_nvenc"/"h264_qsv") and `cached_qsv` into settings.json. With the mic on and NVENC cached it records with NVENC, otherwise QSV Direct. Measure fps with a small `ffplay testsrc2` window moving (a still screen gives few frames).
 4. request_access with the full exe path (the name "Screen Recorder" doesn't resolve).
 5. The computer-use `screenshot` returns a blank grey screen on this PC. Take screenshots with GDI instead (PowerShell: `SetProcessDPIAware`, `Graphics.CopyFromScreen`, save PNG, Read it); get the window rect with `GetWindowRect` after `SetProcessDPIAware`.
    Click coords for computer-use = physical pixel / 2.304 (3200x2000 maps to 1389x868).

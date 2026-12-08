@@ -723,7 +723,7 @@ fn sync_timer(app: &mut AppState) {
 
 /// The capture plans for the selected monitor with what's known about the encoders.
 fn plans_for(app: &AppState, monitor: &MonitorInfo) -> Vec<CapturePlan> {
-    capture_plans(app.encoder.unwrap_or(VideoEncoder::X264), app.qsv_ok, monitor)
+    capture_plans(app.encoder.unwrap_or(VideoEncoder::X264), app.qsv_ok, monitor, app.settings.capture_mic)
 }
 
 fn selected_monitor(app: &AppState) -> MonitorInfo {
