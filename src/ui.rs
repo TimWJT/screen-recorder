@@ -43,6 +43,7 @@ pub enum ActionId {
     ToggleAutoCopy,
     OpenFolder,
     StartRecording,
+    InstallFfmpeg,
     StopRecording,
     ResetTrim,
     ExportDiscordFree,
@@ -123,6 +124,7 @@ pub struct UiSnapshot<'a> {
     /// Header badge for how recording will encode (`None` while still probing).
     pub encoder_badge: Option<&'static str>,
     pub ffmpeg_found: bool,
+    pub installing_ffmpeg: bool,
     pub view: AppView<'a>,
     pub hover_action: Option<ActionId>,
     pub status_banner: Option<(&'a str, bool)>, // (message, is_error)
@@ -682,22 +684,48 @@ impl Renderer {
                         action: ActionId::ToggleReplay,
                     });
 
-                    // --- Big Record CTA at bottom ---
+                    // --- Big Record CTA (or one-click FFmpeg install) at bottom ---
                     let rec_r = rect(pad, h - 72.0, w - pad, h - 22.0);
-                    self.draw_button(
-                        &rt,
-                        rec_r,
-                        &with_hotkey("●   Start Recording"),
-                        RED,
-                        RED_HOVER,
-                        TEXT,
-                        snap.hover_action == Some(ActionId::StartRecording),
-                        true,
-                    );
-                    layout.hits.push(HitBox {
-                        rect: rec_r,
-                        action: ActionId::StartRecording,
-                    });
+                    if !snap.ffmpeg_found {
+                        let label = if snap.installing_ffmpeg {
+                            "Installing FFmpeg..."
+                        } else {
+                            "Install FFmpeg (One-Click)"
+                        };
+                        let bg = if snap.installing_ffmpeg { BTN_BG } else { DISCORD };
+                        let hv = if snap.installing_ffmpeg { BTN_BG } else { DISCORD_HOVER };
+                        self.draw_button(
+                            &rt,
+                            rec_r,
+                            label,
+                            bg,
+                            hv,
+                            TEXT,
+                            !snap.installing_ffmpeg && snap.hover_action == Some(ActionId::InstallFfmpeg),
+                            true,
+                        );
+                        if !snap.installing_ffmpeg {
+                            layout.hits.push(HitBox {
+                                rect: rec_r,
+                                action: ActionId::InstallFfmpeg,
+                            });
+                        }
+                    } else {
+                        self.draw_button(
+                            &rt,
+                            rec_r,
+                            &with_hotkey("●   Start Recording"),
+                            RED,
+                            RED_HOVER,
+                            TEXT,
+                            snap.hover_action == Some(ActionId::StartRecording),
+                            true,
+                        );
+                        layout.hits.push(HitBox {
+                            rect: rec_r,
+                            action: ActionId::StartRecording,
+                        });
+                    }
                 }
 
                 AppView::Settings {

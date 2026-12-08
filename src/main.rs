@@ -23,6 +23,7 @@ mod replay;
 mod settings;
 mod tray;
 mod ui;
+mod update;
 mod util;
 
 use std::cell::RefCell;
@@ -92,6 +93,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Posted by worker threads after they send a `WorkerMsg`, so the UI reacts at once without
 /// polling. The 30 Hz timer only runs while recording or exporting (live timer / progress).
 const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Posted by `--quit` (installer/uninstaller) to close cleanly without a confirmation dialog.
+const WM_APP_QUIT: u32 = WM_APP + 3;
 /// A recording that fails this soon after starting is retried with the next capture plan.
 const EARLY_FAILURE_SECS: f64 = 6.0;
 // Tray menu commands.
@@ -103,6 +106,7 @@ const IDM_START_HIDDEN: u32 = 5;
 const IDM_QUIT: u32 = 6;
 const IDM_REPLAY: u32 = 7;
 const IDM_SAVE_REPLAY: u32 = 8;
+const IDM_UPDATE: u32 = 9;
 // Tray events (NOTIFYICON_VERSION_4, in LOWORD(lParam)).
 const NIN_SELECT: u32 = 0x400;
 const NIN_KEYSELECT: u32 = 0x401;
@@ -116,6 +120,12 @@ const WINDOW_STYLE_MAIN: WINDOW_STYLE =
 
 enum WorkerMsg {
     EncoderDetected(EncoderProbe),
+    FfmpegInstalled(Result<PathBuf, String>),
+    UpdateChecked {
+        manual: bool,
+        result: Result<update::Release, String>,
+    },
+    UpdateDownloaded(Result<(PathBuf, Vec<u8>), String>),
     RecordingStopped(Result<StopOutcome, String>),
     PreviewReady(PreviewFrame),
     ReplaySaved(Result<StopOutcome, String>),
@@ -169,6 +179,9 @@ struct AppState {
     settings: Settings,
     monitors: Vec<MonitorInfo>,
     ffmpeg: Option<PathBuf>,
+    installing_ffmpeg: bool,
+    available_update: Option<update::Release>,
+    updating: bool,
     encoder: Option<VideoEncoder>,
     /// Intel Quick Sync usable (from the probe or its cached result).
     qsv_ok: bool,
@@ -282,11 +295,32 @@ fn discard_warning(app: &AppState, closing: bool) -> Option<&'static str> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_quit = args.iter().any(|a| a == "--quit");
+    let cli_tray = args.iter().any(|a| a == "--tray");
+
+    if cli_quit {
+        unsafe {
+            if let Ok(existing) = FindWindowW(WND_CLASS, PCWSTR::null()) {
+                let _ = PostMessageW(Some(existing), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+                for _ in 0..30 {
+                    if FindWindowW(WND_CLASS, PCWSTR::null()).is_err() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        return;
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // ShellExecute (Open folder / Play / Show file) expects COM on the calling thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
+
+    update::clean_up();
 
     // Single-instance guard: if already running, bring the existing window to the front.
     let instance_mutex: Option<HANDLE> = unsafe {
@@ -387,7 +421,7 @@ fn main() {
         crate::tray::register_taskbar_created();
         let tray = Tray::new(hwnd);
         // Without a tray icon (Explorer not running) a hidden window couldn't be brought back.
-        let start_hidden = settings.start_minimized && tray.is_added();
+        let start_hidden = (cli_tray || settings.start_minimized) && tray.is_added();
 
         // Apply hide-from-capture affinity
         apply_capture_affinity(hwnd, settings.hide_from_capture);
@@ -424,6 +458,9 @@ fn main() {
                 settings,
                 monitors,
                 ffmpeg,
+                installing_ffmpeg: false,
+                available_update: None,
+                updating: false,
                 encoder: initial_encoder.filter(|_| initial_qsv.is_some()),
                 qsv_ok: initial_qsv.unwrap_or(false),
                 probing: false,
@@ -468,6 +505,7 @@ fn main() {
             if app.encoder.is_none() {
                 start_probe(app);
             }
+            maybe_auto_check_update(app);
         });
 
         if !start_hidden {
@@ -626,6 +664,14 @@ fn run_tray_menu(hwnd: HWND, x: i32, y: i32) -> u32 {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, checked(close_to_tray), IDM_CLOSE_TO_TRAY as usize, w!("Hide to tray when closing"));
         let _ = AppendMenuW(menu, checked(start_hidden), IDM_START_HIDDEN as usize, w!("Start hidden in tray"));
+        let update_label = with_app(|app| match &app.available_update {
+            Some(rel) if app.updating => format!("Downloading v{}...", rel.version),
+            Some(rel) => format!("Install update v{}", rel.version),
+            None => "Check for updates".into(),
+        })
+        .unwrap_or_else(|| "Check for updates".into());
+        let upd_w = crate::util::wide(&update_label);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_UPDATE as usize, PCWSTR(upd_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT as usize, w!("Quit"));
         let _ = SetMenuDefaultItem(menu, IDM_OPEN, 0);
@@ -672,6 +718,58 @@ fn wake_ui(hwnd_raw: isize) {
 }
 
 /// Probe encoders in the background; the result arrives as `WorkerMsg::EncoderDetected`.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn maybe_auto_check_update(app: &mut AppState) {
+    if !app.settings.check_for_updates {
+        return;
+    }
+    let now = now_unix_secs();
+    if now.saturating_sub(app.settings.last_update_check) < 24 * 3600 {
+        return;
+    }
+    spawn_update_check(app, false);
+}
+
+fn spawn_update_check(app: &mut AppState, manual: bool) {
+    let tx = app.tx.clone();
+    let hwnd_raw = app.hwnd.0 as isize;
+    let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
+        let result = update::check_latest();
+        let _ = tx.send(WorkerMsg::UpdateChecked { manual, result });
+        wake_ui(hwnd_raw);
+    });
+}
+
+fn trigger_update_action(app: &mut AppState) {
+    if app.updating {
+        return;
+    }
+    if let Some(rel) = app.available_update.clone() {
+        if update::installed() && update::has_signing_key() {
+            app.updating = true;
+            app.status_banner = Some((format!("Downloading Screen Recorder v{}...", rel.version), false));
+            let tx = app.tx.clone();
+            let hwnd_raw = app.hwnd.0 as isize;
+            let _ = thread::Builder::new().name("update-download".into()).spawn(move || {
+                let res = update::fetch_installer(&rel);
+                let _ = tx.send(WorkerMsg::UpdateDownloaded(res));
+                wake_ui(hwnd_raw);
+            });
+        } else {
+            open_in_shell(std::path::Path::new(update::PAGE));
+        }
+    } else {
+        app.status_banner = Some(("Checking GitHub for updates...".into(), false));
+        spawn_update_check(app, true);
+    }
+}
+
 fn start_probe(app: &mut AppState) {
     let Some(ff) = app.ffmpeg.clone() else {
         return;
@@ -820,6 +918,72 @@ fn pump(app: &mut AppState) -> bool {
                     app.settings.cached_encoder = Some(name);
                     app.settings.cached_qsv = Some(probe.qsv);
                     app.settings.save();
+                }
+            }
+            WorkerMsg::FfmpegInstalled(res) => {
+                app.installing_ffmpeg = false;
+                match res {
+                    Ok(path) => {
+                        let ptx = app.tx.clone();
+                        let hwnd_raw = app.hwnd.0 as isize;
+                        app.preview = Some(PreviewEngine::start(path.clone(), move |frame| {
+                            let _ = ptx.send(WorkerMsg::PreviewReady(frame));
+                            wake_ui(hwnd_raw);
+                        }));
+                        app.ffmpeg = Some(path);
+                        app.status_banner = Some(("FFmpeg installed! Ready to record.".into(), false));
+                        start_probe(app);
+                    }
+                    Err(e) => {
+                        app.status_banner = Some((e, true));
+                    }
+                }
+            }
+            WorkerMsg::UpdateChecked { manual, result } => match result {
+                Ok(rel) => {
+                    app.settings.last_update_check = now_unix_secs();
+                    app.settings.save();
+                    if update::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) {
+                        let msg = format!(
+                            "Screen Recorder v{} is available (right-click tray → Install update).",
+                            rel.version
+                        );
+                        if window_hidden(app.hwnd) {
+                            app.tray.notify("Update available", &msg);
+                        }
+                        app.status_banner = Some((msg, false));
+                        app.available_update = Some(rel);
+                    } else if manual {
+                        app.status_banner = Some((
+                            format!("You're on the latest version (v{}).", env!("CARGO_PKG_VERSION")),
+                            false,
+                        ));
+                    }
+                }
+                Err(e) if manual => {
+                    app.status_banner = Some((e, true));
+                }
+                Err(_) => {}
+            },
+            WorkerMsg::UpdateDownloaded(res) => {
+                app.updating = false;
+                match res {
+                    Ok((path, sig)) => {
+                        if !update::verify_file(&path, &sig) {
+                            app.status_banner = Some((
+                                "Downloaded installer failed verification and wasn't run.".into(),
+                                true,
+                            ));
+                        } else {
+                            let _ = std::process::Command::new(&path)
+                                .args(["/SILENT", "/CLOSEAPPLICATIONS"])
+                                .spawn();
+                            let _ = unsafe { DestroyWindow(app.hwnd) };
+                        }
+                    }
+                    Err(e) => {
+                        app.status_banner = Some((e, true));
+                    }
                 }
             }
             WorkerMsg::RecordingStopped(res) => {
@@ -1418,6 +1582,7 @@ unsafe extern "system" fn wnd_proc(
                         window_target: app.window_target.as_ref().map(|t| t.title.as_str()),
                         encoder_badge,
                         ffmpeg_found: app.ffmpeg.is_some(),
+                        installing_ffmpeg: app.installing_ffmpeg,
                         view,
                         hover_action: app.hover_action,
                         status_banner: banner,
@@ -1428,6 +1593,11 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             let _ = ValidateRect(Some(hwnd), None);
+            LRESULT(0)
+        }
+
+        WM_APP_QUIT => {
+            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
 
@@ -1502,6 +1672,9 @@ unsafe extern "system" fn wnd_proc(
                         }
                         IDM_SAVE_REPLAY => {
                             with_app(save_replay);
+                        }
+                        IDM_UPDATE => {
+                            with_app(trigger_update_action);
                         }
                         IDM_QUIT => quit(hwnd),
                         _ => {}
@@ -1809,6 +1982,19 @@ fn handle_action(app: &mut AppState, action: ActionId) {
             open_in_shell(&app.settings.save_dir);
         }
         ActionId::StartRecording => start_recording(app),
+        ActionId::InstallFfmpeg => {
+            if !app.installing_ffmpeg {
+                app.installing_ffmpeg = true;
+                app.status_banner = Some(("Installing FFmpeg via WinGet (takes ~30-60 s)...".into(), false));
+                let tx = app.tx.clone();
+                let hwnd_raw = app.hwnd.0 as isize;
+                let _ = thread::Builder::new().name("install-ffmpeg".into()).spawn(move || {
+                    let res = crate::util::install_ffmpeg_via_winget();
+                    let _ = tx.send(WorkerMsg::FfmpegInstalled(res));
+                    wake_ui(hwnd_raw);
+                });
+            }
+        }
         ActionId::StopRecording => stop_recording(app),
         ActionId::ResetTrim => {
             if let AppMode::Review { clip, .. } = &mut app.mode {
@@ -2287,6 +2473,10 @@ fn poll_replay(app: &mut AppState) -> bool {
         None => return false,
     };
     let Some((err, elapsed)) = failed else {
+        if let Some((f, setting)) = app.replay.as_mut().and_then(|r| r.check_slow()) {
+            app.status_banner = Some((recorder::slow_message(f, setting, "Instant Replay"), true));
+            return true;
+        }
         return false;
     };
     let mut fallbacks = std::mem::take(&mut app.replay_fallbacks);

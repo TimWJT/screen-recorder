@@ -149,6 +149,12 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
             }
         }
     }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let app_ff = PathBuf::from(&local_app).join("ScreenRecorder\\ffmpeg.exe");
+        if app_ff.is_file() {
+            return Some(app_ff);
+        }
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("ffmpeg.exe");
@@ -172,6 +178,43 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Install FFmpeg via WinGet (`Gyan.FFmpeg.Essentials`) without opening a console window.
+pub fn install_ffmpeg_via_winget() -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let status = Command::new("winget")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "install",
+            "--id",
+            "Gyan.FFmpeg.Essentials",
+            "--exact",
+            "--silent",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| {
+            "WinGet isn't available here. Download FFmpeg manually and put ffmpeg.exe next to this app.".to_string()
+        })?;
+
+    if let Some(found) = find_ffmpeg() {
+        return Ok(found);
+    }
+    if !status.success() {
+        return Err(
+            "WinGet couldn't install FFmpeg. Run `winget install Gyan.FFmpeg` in PowerShell or put ffmpeg.exe next to this app."
+                .into(),
+        );
+    }
+    Err("FFmpeg installed, but couldn't be found yet. Restart Screen Recorder.".into())
 }
 
 fn find_file_recursive(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {

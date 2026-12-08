@@ -23,8 +23,8 @@ use crate::audio::{AudioRing, AudioRingCapture, AudioSource};
 use crate::capture_target::CaptureSpec;
 use crate::focus::FocusSummary;
 use crate::recorder::{
-    capture_command, drain_stderr, ffmpeg_error, probe_duration, watch_progress, CapturePlan, RecordedClip,
-    StopOutcome, PROGRESS_ARGS,
+    capture_command, drain_stderr, ffmpeg_error, probe_duration, watch_progress, CapturePlan, FrameLog, RecordedClip,
+    StopOutcome, PROGRESS_ARGS, SLOW_SHARE,
 };
 use crate::settings::Settings;
 use crate::util::temp_dir;
@@ -89,6 +89,8 @@ pub struct ReplayBuffer {
     mic_cap: Option<AudioRingCapture>,
     /// Audio sources the user turned on that couldn't start.
     audio_problems: Vec<String>,
+    frames: FrameLog,
+    slow_fps: Option<f64>,
 }
 
 /// Parse one `segments.csv` line: `seg_014.mkv,14.033000,15.033000`.
@@ -132,7 +134,8 @@ impl ReplayBuffer {
         crate::util::kill_with_app(&child);
         let spawn_at = Instant::now();
         let stderr_tail = drain_stderr(&mut child);
-        let video_start = watch_progress(&mut child, spawn_at, None);
+        let frames = FrameLog::default();
+        let video_start = watch_progress(&mut child, spawn_at, Some(frames.clone()));
 
         let keep = seconds + AUDIO_SPARE_SECS;
         let mut audio_problems = Vec::new();
@@ -220,6 +223,8 @@ impl ReplayBuffer {
             sys_cap,
             mic_cap,
             audio_problems,
+            frames,
+            slow_fps: None,
         })
     }
 
@@ -235,6 +240,20 @@ impl ReplayBuffer {
     /// Audio sources that were asked for but didn't start.
     pub fn audio_problems(&self) -> &[String] {
         &self.audio_problems
+    }
+
+    /// Once, if Instant Replay falls well below its fps setting after warm-up.
+    pub fn check_slow(&mut self) -> Option<(f64, u32)> {
+        if self.elapsed_secs() < 4.0 {
+            return None;
+        }
+        let fps = self.frames.recent_fps(Duration::from_secs(3))?;
+        if fps >= self.shared.fps as f64 * SLOW_SHARE {
+            return None;
+        }
+        let first = self.slow_fps.is_none();
+        self.slow_fps = Some(self.slow_fps.map_or(fps, |f| f.min(fps)));
+        first.then_some((fps, self.shared.fps))
     }
 
     /// `Some(error)` once FFmpeg has quit by itself.

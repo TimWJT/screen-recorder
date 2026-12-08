@@ -1,8 +1,9 @@
 name: release
 
 # Cut a release with tools/release.ps1 (sets the version, tags, pushes). A pushed v* tag runs
-# the tests, builds the portable exe and attaches it to a DRAFT release, which is reviewed and
-# published from the Releases page (or `gh release edit vX.Y.Z --draft=false`).
+# the tests, builds the installer and portable exe, optionally Authenticode-signs them via
+# SignPath (when SIGNPATH_ORGANIZATION_ID is set), signs the installer for in-app updates (when
+# UPDATE_SIGNING_KEY is set), and attaches everything to a DRAFT release.
 #
 # Windows only: the app is Win32 + Direct2D + WASAPI.
 
@@ -12,18 +13,20 @@ on:
       - 'v*'
   workflow_dispatch:
 
-# Building runs other people's code (crates' build scripts), so it gets a read-only token.
-# Only the small publish job, which builds nothing, can write releases.
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SIGN: ${{ startsWith(github.ref, 'refs/tags/') && vars.SIGNPATH_ORGANIZATION_ID != '' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      # Third-party actions are pinned to a commit, so a moved tag can't change what runs.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -49,14 +52,108 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Portable exe and checksum
+      - name: Inno Setup
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          $name = "ScreenRecorder_${{ steps.version.outputs.version }}_x64-portable.exe"
-          Copy-Item target\release\screen-recorder.exe "dist\$name"
-          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist\$name.sha256" -Value "$hash  $name" -NoNewline -Encoding ascii
+          choco install innosetup --version 6.7.1 -y --no-progress --allow-downgrade
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $sig = Get-AuthenticodeSignature $iscc
+          if ($sig.Status -ne 'Valid') { throw "Inno Setup ISCC.exe has invalid Authenticode signature: $($sig.Status)" }
+          "${env:ProgramFiles(x86)}\Inno Setup 6" >> $env:GITHUB_PATH
+
+      - name: Prepare signing
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          iscc /DAppVersion=${{ steps.version.outputs.version }} /DSignedSetup installer\screen-recorder.iss
+          if ($LASTEXITCODE -eq 0) { throw 'iscc built an installer without asking for a signed uninstaller' }
+          $global:LASTEXITCODE = 0
+          $e32 = @(Get-ChildItem installer\signing\uninst-*.e32)
+          if ($e32.Count -ne 1) { throw "Expected one uninstaller to sign, found $($e32.Count)" }
+          New-Item -ItemType Directory unsigned-app | Out-Null
+          Copy-Item target\release\screen-recorder.exe, $e32[0].FullName unsigned-app
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: unsigned-app
+        if: env.SIGN == 'true'
+        with:
+          name: unsigned-app
+          path: unsigned-app/*
+
+      - uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+        if: env.SIGN == 'true'
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: screen-recorder
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.unsigned-app.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          output-artifact-directory: signed-app
+
+      - name: Use signed app
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem signed-app) {
+            $sig = Get-AuthenticodeSignature $file.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($file.Name) came back from SignPath unsigned: $($sig.Status)" }
+          }
+          Copy-Item signed-app\screen-recorder.exe target\release\screen-recorder.exe -Force
+          Copy-Item signed-app\uninst-*.e32 installer\signing -Force
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $defines = @('/DAppVersion=${{ steps.version.outputs.version }}')
+          if ($env:SIGN -eq 'true') { $defines += '/DSignedSetup' }
+          iscc @defines installer\screen-recorder.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:SIGN -eq 'true') {
+            New-Item -ItemType Directory unsigned-setup | Out-Null
+            Copy-Item dist\*-setup.exe unsigned-setup
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: unsigned-setup
+        if: env.SIGN == 'true'
+        with:
+          name: unsigned-setup
+          path: unsigned-setup/*
+
+      - uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+        if: env.SIGN == 'true'
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: screen-recorder
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          output-artifact-directory: signed-setup
+
+      - name: Use signed installer
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem signed-setup) {
+            $sig = Get-AuthenticodeSignature $file.FullName
+            if ($sig.Status -ne 'Valid') { throw "$($file.Name) came back from SignPath unsigned: $($sig.Status)" }
+          }
+          Copy-Item signed-setup\*-setup.exe dist -Force
+
+      - name: Portable and checksums
+        shell: pwsh
+        run: |
+          Copy-Item target\release\screen-recorder.exe "dist\ScreenRecorder_${{ steps.version.outputs.version }}_x64-portable.exe"
+          foreach ($file in Get-ChildItem dist\*.exe) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            Set-Content -Path "$($file.FullName).sha256" -Value "$hash  $($file.Name)" -NoNewline -Encoding ascii
+          }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -75,6 +172,21 @@ jobs:
           name: screen-recorder-${{ needs.build.outputs.version }}
           path: dist
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: src
+          sparse-checkout: |
+            tools/sign-release.ps1
+            assets/update-key.pub
+          sparse-checkout-cone-mode: false
+
+      - name: Sign update installer
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: src/tools/sign-release.ps1 dist
+
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -82,23 +194,18 @@ jobs:
           draft: true
           files: dist/*
           body: |
-            ## ⬇️ [Download Screen Recorder for Windows](https://github.com/TimWJT/screen-recorder/releases/download/${{ github.ref_name }}/ScreenRecorder_${{ needs.build.outputs.version }}_x64-portable.exe)
+            [![Download for Windows (recommended)](https://raw.githubusercontent.com/TimWJT/screen-recorder/master/assets/download-button.svg)](https://github.com/TimWJT/screen-recorder/releases/download/${{ github.ref_name }}/ScreenRecorder_${{ needs.build.outputs.version }}_x64-setup.exe)
 
-            No install: save the file anywhere and open it. Windows 10 or 11, 64-bit.
+            **Not sure which file to pick? Click the green button** to download the installer, then open it and follow the steps.
 
-            ### You also need FFmpeg
+            ## Other downloads
 
-            Screen Recorder uses FFmpeg to record and export. Install it once: open **PowerShell** and run
+            | You want | Download the file ending in |
+            |---|---|
+            | **Install it** (Start menu, optional start with Windows, auto-updates) | **`_x64-setup.exe`** |
+            | **No install**, just run it | **`_x64-portable.exe`** |
 
-            ```
-            winget install Gyan.FFmpeg
-            ```
+            Windows 10 or 11, 64-bit.
 
-            then start Screen Recorder. (Or put `ffmpeg.exe` next to the Screen Recorder file.)
-
-            ### First launch warning
-
-            The app is free and not code-signed, so Windows may warn once:
-            "Windows protected your PC": click **More info**, then **Run anyway**.
-
-            The `.sha256` file is a checksum for checking the download by hand; you don't need it.
+            ### FFmpeg
+            Screen Recorder uses FFmpeg to record and export. If it's not installed yet, click **Install FFmpeg (One-Click)** inside the app (or run `winget install Gyan.FFmpeg` in PowerShell, or place `ffmpeg.exe` next to the app).

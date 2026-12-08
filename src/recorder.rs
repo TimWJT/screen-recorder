@@ -378,7 +378,7 @@ impl FrameLog {
 }
 
 /// Below this share of the fps setting, a recording counts as too slow to keep quiet about.
-const SLOW_SHARE: f64 = 0.6;
+pub(crate) const SLOW_SHARE: f64 = 0.6;
 
 #[derive(Debug, Clone)]
 pub struct RecordedClip {

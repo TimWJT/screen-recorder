@@ -74,6 +74,10 @@ fn default_replay_hotkey() -> Hotkey {
     Hotkey::F10
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_replay_seconds() -> u32 {
     30
 }
@@ -129,6 +133,12 @@ pub struct Settings {
     /// switched on by itself at launch.)
     #[serde(default = "default_replay_seconds")]
     pub replay_seconds: u32,
+    /// Check GitHub once a day for a newer release.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
+    /// Unix timestamp (seconds) of the last automatic update check.
+    #[serde(default)]
+    pub last_update_check: u64,
 }
 
 impl Default for Settings {
@@ -156,6 +166,8 @@ impl Default for Settings {
             last_region: None,
             replay_hotkey: Hotkey::F10,
             replay_seconds: 30,
+            check_for_updates: true,
+            last_update_check: 0,
         }
     }
 }
